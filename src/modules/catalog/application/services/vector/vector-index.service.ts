@@ -552,7 +552,8 @@ export class VectorIndexService implements OnModuleInit, OnModuleDestroy {
         }
     }
 
-    // Cập nhật metadata ở một collection cụ thể; migration có thể cần đồng bộ cả collection đang đọc và collection đang build.
+    // Lọc theo đúng ID trong từng collection. Nếu embedding chưa được tạo thì không có điểm cần cập nhật.
+    // Lỗi collection hoặc kết nối vẫn đi qua retry; job embedding sẽ ghi metadata khi tạo vector mới.
     private updatePayloadInCollection(
         collection: string,
         productId: string,
@@ -562,7 +563,10 @@ export class VectorIndexService implements OnModuleInit, OnModuleDestroy {
             `/collections/${collection}/points/payload?wait=true`,
             {
                 method: 'POST',
-                body: JSON.stringify({ points: [productId], payload }),
+                body: JSON.stringify({
+                    filter: { must: [{ has_id: [productId] }] },
+                    payload,
+                }),
             },
         );
     }

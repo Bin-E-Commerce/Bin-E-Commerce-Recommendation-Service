@@ -95,6 +95,64 @@ describe('VectorIndexService', () => {
         expect(mockFetch).toHaveBeenCalledTimes(3);
     });
 
+    // Filter theo ID cho phép đồng bộ catalog trước khi embedding tồn tại, nhưng 404 của collection vẫn phải retry.
+    it('should scope payload changes to existing points and surface collection errors', async () => {
+        // Arrange
+        const target = new VectorIndexService(createConfig());
+        const collection = 'recommendation_product_embeddings_current_v1';
+        const productId = '10000000-0000-4000-8000-000000000001';
+        const payload = { status: 'ACTIVE', isInStock: false };
+        mockFetch
+            .mockResolvedValueOnce(createJsonResponse({ result: {} }))
+            .mockResolvedValueOnce(
+                createJsonResponse({
+                    result: {
+                        aliases: [
+                            {
+                                alias_name:
+                                    'recommendation_product_embeddings_current',
+                                collection_name: collection,
+                            },
+                        ],
+                    },
+                }),
+            )
+            .mockResolvedValueOnce(
+                createJsonResponse({
+                    result: {
+                        config: {
+                            params: {
+                                vectors: { size: 1536, distance: 'Cosine' },
+                            },
+                        },
+                    },
+                }),
+            )
+            .mockResolvedValueOnce(createJsonResponse({ result: {} }))
+            .mockResolvedValueOnce({ ok: false, status: 404 } as Response);
+
+        // Act
+        const update = await target.updateProductPayload(productId, payload);
+
+        // Assert
+        expect(update).toBeUndefined();
+        expect(mockFetch).toHaveBeenLastCalledWith(
+            expect.stringContaining(
+                `/collections/${collection}/points/payload`,
+            ),
+            expect.objectContaining({
+                method: 'POST',
+                body: JSON.stringify({
+                    filter: { must: [{ has_id: [productId] }] },
+                    payload,
+                }),
+            }),
+        );
+        await expect(
+            target.updateProductPayload(productId, payload),
+        ).rejects.toThrow('QDRANT_PAYLOAD_UPDATE_FAILED_404');
+    });
+
     // Alias cũ có thể tiếp tục phục vụ sau deploy; kiểm tra metric thật của collection đó trước khi bật search.
     it('should keep semantic search unavailable when the active alias uses Euclid', async () => {
         // Arrange

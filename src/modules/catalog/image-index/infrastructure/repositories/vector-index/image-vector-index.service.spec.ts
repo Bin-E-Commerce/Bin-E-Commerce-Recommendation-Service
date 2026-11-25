@@ -1,0 +1,685 @@
+// Kiểm tra vector space, cache và rollout bằng HTTP mock; không ghi Qdrant thật.
+import { createHash } from 'node:crypto';
+import { ConfigService } from '@nestjs/config';
+import { ImageVectorIndexService } from '@/modules/catalog/image-index/infrastructure/repositories/vector-index/image-vector-index.service';
+
+describe('ImageVectorIndexService versioned rollout', () => {
+    // Từ chối ngưỡng sai ngay lúc khởi tạo để cấu hình lỗi không làm tìm ảnh rộng hơn dự kiến.
+    it.each(['', 'not-a-number', '-0.01', '1.01'])(
+        'should reject invalid minimum similarity score %s',
+        (minimumScore) => {
+            const config = {
+                get: (key: string, fallback?: string) =>
+                    key === 'IMAGE_SEARCH_MIN_SIMILARITY_SCORE'
+                        ? minimumScore
+                        : fallback,
+            } as ConfigService;
+
+            expect(() => new ImageVectorIndexService(config)).toThrow(
+                'IMAGE_SEARCH_MIN_SIMILARITY_SCORE_INVALID',
+            );
+        },
+    );
+
+    // Giữ alias hiện tại trỏ collection cũ để bản mới backfill độc lập trước khi operator chuyển traffic.
+    it('should write to the new physical collection without moving the existing alias', async () => {
+        const alias = 'recommendation_product_image_embeddings_current';
+        const modelVersion = 'pe-core-v2';
+        const preprocessVersion = 'pe-core-image-transform-v1';
+        const vectorSpaceFingerprint = createHash('sha256')
+            .update(`${modelVersion}:${preprocessVersion}:512`)
+            .digest('hex')
+            .slice(0, 12);
+        const physicalCollection = `${alias}_v2_${vectorSpaceFingerprint}`;
+        const fetchMock = jest
+            .spyOn(globalThis, 'fetch')
+            .mockImplementation(async (input, init) => {
+                const url = String(input);
+                if (
+                    url.includes('/collections/') &&
+                    init?.method !== 'POST' &&
+                    !url.endsWith('/collections/aliases') &&
+                    !url.includes('/points')
+                ) {
+                    return new Response(
+                        JSON.stringify({
+                            result: {
+                                config: {
+                                    params: {
+                                        vectors: {
+                                            size: 512,
+                                            distance: 'Cosine',
+                                            multivector_config: {
+                                                comparator: 'max_sim',
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                        }),
+                    );
+                }
+                if (url === 'http://qdrant.test/aliases') {
+                    return new Response(
+                        JSON.stringify({
+                            result: {
+                                aliases: [
+                                    {
+                                        alias_name: alias,
+                                        collection_name: `${alias}_v1`,
+                                    },
+                                ],
+                            },
+                        }),
+                    );
+                }
+                if (
+                    url.includes(`/collections/${physicalCollection}/points/`)
+                ) {
+                    return new Response(null, { status: 404 });
+                }
+                if (
+                    init?.method === 'PUT' &&
+                    url.includes(`/collections/${physicalCollection}/points?`)
+                ) {
+                    return new Response('{}');
+                }
+                return new Response('{}', { status: 500 });
+            });
+        const config = {
+            get: (key: string, fallback?: string) =>
+                ({
+                    QDRANT_URL: 'http://qdrant.test',
+                    IMAGE_QDRANT_COLLECTION_ALIAS: alias,
+                    IMAGE_QDRANT_COLLECTION_VERSION: '2',
+                    IMAGE_SEARCH_MODEL_VERSION: modelVersion,
+                })[key] ?? fallback,
+        } as ConfigService;
+        const target = new ImageVectorIndexService(config);
+
+        try {
+            // Dùng vector đơn vị tối giản để tập trung kiểm tra đường ghi và không gian version.
+            const imageVector = [1, ...Array<number>(511).fill(0)];
+            const secondImageVector = [...Array<number>(511).fill(0), 1];
+            await target.upsertImage('product-id', '2', 'a'.repeat(64), [
+                imageVector,
+                secondImageVector,
+            ]);
+
+            const requestedUrls = fetchMock.mock.calls.map(([input]) =>
+                String(input),
+            );
+            expect(
+                requestedUrls.some((url) =>
+                    url.includes(`/collections/${physicalCollection}/points?`),
+                ),
+            ).toBe(true);
+            expect(
+                requestedUrls.some(
+                    (url) => url === 'http://qdrant.test/aliases',
+                ),
+            ).toBe(true);
+            expect(
+                requestedUrls.some((url) =>
+                    url.includes(`/collections/${alias}/points`),
+                ),
+            ).toBe(false);
+            const upsertCall = fetchMock.mock.calls.find(
+                ([input, init]) =>
+                    String(input).includes(
+                        `/collections/${physicalCollection}/points?`,
+                    ) && init?.method === 'PUT',
+            );
+            expect(
+                JSON.parse(String(upsertCall?.[1]?.body)).points[0].payload,
+            ).toMatchObject({
+                modelVersion,
+                preprocessVersion,
+            });
+            expect(
+                JSON.parse(String(upsertCall?.[1]?.body)).points[0].vector,
+            ).toEqual([imageVector, secondImageVector]);
+
+            // Cùng collection version nhưng model khác phải tạo physical collection khác để không trộn vector space.
+            const otherModelVersion = 'pe-core-v3';
+            const otherTarget = new ImageVectorIndexService({
+                get: (key: string, fallback?: string) =>
+                    ({
+                        QDRANT_URL: 'http://qdrant.test',
+                        IMAGE_QDRANT_COLLECTION_ALIAS: alias,
+                        IMAGE_QDRANT_COLLECTION_VERSION: '2',
+                        IMAGE_SEARCH_MODEL_VERSION: otherModelVersion,
+                    })[key] ?? fallback,
+            } as ConfigService);
+            await otherTarget.ensureReady();
+            const otherFingerprint = createHash('sha256')
+                .update(`${otherModelVersion}:${preprocessVersion}:512`)
+                .digest('hex')
+                .slice(0, 12);
+            const requestedUrlsAfterOtherModel = fetchMock.mock.calls.map(
+                ([input]) => String(input),
+            );
+            expect(requestedUrlsAfterOtherModel).toContain(
+                `http://qdrant.test/collections/${alias}_v2_${otherFingerprint}`,
+            );
+        } finally {
+            fetchMock.mockRestore();
+        }
+    });
+
+    // Qdrant liệt kê alias ở result.aliases từ GET /aliases.
+    // Chỉ gọi POST tạo alias sau khi xác nhận alias chưa tồn tại.
+    it('should create an image alias when none exists', async () => {
+        // Arrange
+        const alias = 'recommendation_product_image_embeddings_current';
+        const modelVersion = 'pe-core-empty-alias-v1';
+        const preprocessVersion = 'pe-core-image-transform-v1';
+        const fingerprint = createHash('sha256')
+            .update(`${modelVersion}:${preprocessVersion}:512`)
+            .digest('hex')
+            .slice(0, 12);
+        const physicalCollection = `${alias}_v2_${fingerprint}`;
+        const fetchMock = jest
+            .spyOn(globalThis, 'fetch')
+            .mockImplementation(async (input, init) => {
+                const url = String(input);
+                if (
+                    url ===
+                    `http://qdrant.test/collections/${physicalCollection}`
+                ) {
+                    return new Response(
+                        JSON.stringify({
+                            result: {
+                                config: {
+                                    params: {
+                                        vectors: {
+                                            size: 512,
+                                            distance: 'Cosine',
+                                            multivector_config: {
+                                                comparator: 'max_sim',
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                        }),
+                    );
+                }
+                if (url === 'http://qdrant.test/aliases') {
+                    return new Response(
+                        JSON.stringify({ result: { aliases: [] } }),
+                    );
+                }
+                if (
+                    url.includes(`/collections/${physicalCollection}/index?`) &&
+                    init?.method === 'PUT'
+                ) {
+                    return new Response('{}');
+                }
+                if (
+                    url === 'http://qdrant.test/collections/aliases' &&
+                    init?.method === 'POST'
+                ) {
+                    return new Response(JSON.stringify({ result: true }));
+                }
+                return new Response('{}', { status: 500 });
+            });
+        const config = {
+            get: (key: string, fallback?: string) =>
+                ({
+                    QDRANT_URL: 'http://qdrant.test',
+                    IMAGE_QDRANT_COLLECTION_ALIAS: alias,
+                    IMAGE_QDRANT_COLLECTION_VERSION: '2',
+                    IMAGE_SEARCH_MODEL_VERSION: modelVersion,
+                })[key] ?? fallback,
+        } as ConfigService;
+        const target = new ImageVectorIndexService(config);
+
+        try {
+            // Act
+            await target.ensureReady();
+
+            // Assert
+            const requests = fetchMock.mock.calls.map(([input, init]) => ({
+                url: String(input),
+                method: init?.method ?? 'GET',
+                ...(init?.body ? { body: String(init.body) } : {}),
+            }));
+            expect(requests).toEqual([
+                {
+                    url: `http://qdrant.test/collections/${physicalCollection}`,
+                    method: 'GET',
+                },
+                {
+                    url: `http://qdrant.test/collections/${physicalCollection}/index?wait=true`,
+                    method: 'PUT',
+                    body: JSON.stringify({
+                        field_name: 'catalogRevision',
+                        field_schema: 'keyword',
+                    }),
+                },
+                {
+                    url: `http://qdrant.test/collections/${physicalCollection}/index?wait=true`,
+                    method: 'PUT',
+                    body: JSON.stringify({
+                        field_name: 'imageFingerprint',
+                        field_schema: 'keyword',
+                    }),
+                },
+                {
+                    url: `http://qdrant.test/collections/${physicalCollection}/index?wait=true`,
+                    method: 'PUT',
+                    body: JSON.stringify({
+                        field_name: 'modelVersion',
+                        field_schema: 'keyword',
+                    }),
+                },
+                {
+                    url: `http://qdrant.test/collections/${physicalCollection}/index?wait=true`,
+                    method: 'PUT',
+                    body: JSON.stringify({
+                        field_name: 'preprocessVersion',
+                        field_schema: 'keyword',
+                    }),
+                },
+                {
+                    url: `http://qdrant.test/collections/${physicalCollection}/index?wait=true`,
+                    method: 'PUT',
+                    body: JSON.stringify({
+                        field_name: 'indexable',
+                        field_schema: 'bool',
+                    }),
+                },
+                { url: 'http://qdrant.test/aliases', method: 'GET' },
+                {
+                    url: 'http://qdrant.test/collections/aliases',
+                    method: 'POST',
+                    body: JSON.stringify({
+                        actions: [
+                            {
+                                create_alias: {
+                                    collection_name: physicalCollection,
+                                    alias_name: alias,
+                                },
+                            },
+                        ],
+                    }),
+                },
+            ]);
+        } finally {
+            fetchMock.mockRestore();
+        }
+    });
+
+    // Collection chưa promote hoặc thiếu alias phải lỗi rõ ràng, tuyệt đối không tạo index khi tìm kiếm.
+    it.each([null, 'old-single-image-collection'])(
+        'should reject unpromoted search collection %s without writing Qdrant',
+        async (activeCollection) => {
+            // Arrange
+            const alias = 'recommendation_product_image_embeddings_current';
+            const fetchMock = jest.spyOn(globalThis, 'fetch').mockResolvedValue(
+                new Response(
+                    JSON.stringify({
+                        result: {
+                            aliases: activeCollection
+                                ? [
+                                      {
+                                          alias_name: alias,
+                                          collection_name: activeCollection,
+                                      },
+                                  ]
+                                : [],
+                        },
+                    }),
+                ),
+            );
+            const config = {
+                get: (_key: string, fallback?: string) => fallback,
+            } as ConfigService;
+            const target = new ImageVectorIndexService(config);
+
+            try {
+                // Act & Assert
+                await expect(
+                    target.searchCandidates({
+                        modelVersion: 'pe-core-s16-384-r255fa76e',
+                        preprocessVersion: 'pe-core-image-transform-v1',
+                        vector: [1, ...Array<number>(511).fill(0)],
+                        limit: 10,
+                    }),
+                ).rejects.toThrow('QDRANT_IMAGE_INDEX_NOT_PROMOTED');
+                expect(fetchMock).toHaveBeenCalledTimes(1);
+                expect(fetchMock.mock.calls[0]?.[1]?.method).toBeUndefined();
+            } finally {
+                fetchMock.mockRestore();
+            }
+        },
+    );
+
+    // Alias đúng tên vẫn chưa đủ: schema single-vector hoặc dimension chữ phải bị từ chối trước query.
+    it.each([
+        { size: 512, distance: 'Cosine' },
+        {
+            size: 1536,
+            distance: 'Cosine',
+            multivector_config: { comparator: 'max_sim' },
+        },
+    ])(
+        'should reject incompatible promoted search schema %j',
+        async (vectors) => {
+            // Arrange
+            const alias = 'recommendation_product_image_embeddings_current';
+            const modelVersion = 'pe-core-s16-384-r255fa76e';
+            const preprocessVersion = 'pe-core-image-transform-v1';
+            const fingerprint = createHash('sha256')
+                .update(`${modelVersion}:${preprocessVersion}:512`)
+                .digest('hex')
+                .slice(0, 12);
+            const fetchMock = jest
+                .spyOn(globalThis, 'fetch')
+                .mockResolvedValueOnce(
+                    new Response(
+                        JSON.stringify({
+                            result: {
+                                aliases: [
+                                    {
+                                        alias_name: alias,
+                                        collection_name: `${alias}_v2_${fingerprint}`,
+                                    },
+                                ],
+                            },
+                        }),
+                    ),
+                )
+                .mockResolvedValueOnce(
+                    new Response(
+                        JSON.stringify({
+                            result: { config: { params: { vectors } } },
+                        }),
+                    ),
+                );
+            const config = {
+                get: (_key: string, fallback?: string) => fallback,
+            } as ConfigService;
+            const target = new ImageVectorIndexService(config);
+
+            try {
+                // Act & Assert
+                await expect(
+                    target.searchCandidates({
+                        modelVersion,
+                        preprocessVersion,
+                        vector: [1, ...Array<number>(511).fill(0)],
+                        limit: 10,
+                    }),
+                ).rejects.toThrow('QDRANT_IMAGE_COLLECTION_SCHEMA_MISMATCH');
+                expect(fetchMock).toHaveBeenCalledTimes(2);
+                expect(
+                    fetchMock.mock.calls.every(([, init]) => !init?.method),
+                ).toBe(true);
+            } finally {
+                fetchMock.mockRestore();
+            }
+        },
+    );
+
+    // Query chỉ đọc collection đã promote và trả ứng viên theo độ tương đồng toàn ảnh.
+    it.each(['base'])(
+        'should return image candidates for %s retrieval',
+        async (mode) => {
+            const alias = 'recommendation_product_image_embeddings_current';
+            const modelVersion = 'pe-core-query-test-v1';
+            const preprocessVersion = 'pe-core-image-transform-v1';
+            const fingerprint = createHash('sha256')
+                .update(`${modelVersion}:${preprocessVersion}:512`)
+                .digest('hex')
+                .slice(0, 12);
+            const collection = `${alias}_v2_${fingerprint}`;
+            const queryUrl = `http://qdrant.test/collections/${collection}/points/query`;
+            const firstId = '10000000-0000-4000-8000-000000000001';
+            const secondId = '10000000-0000-4000-8000-000000000003';
+            const vector = [1, ...Array<number>(511).fill(0)];
+            const otherVector = [0, ...vector.slice(0, 511)];
+            const fetchMock = jest
+                .spyOn(globalThis, 'fetch')
+                .mockImplementation(async (input, init) => {
+                    const url = String(input);
+                    if (url.endsWith(`/collections/${collection}`)) {
+                        return new Response(
+                            JSON.stringify({
+                                result: {
+                                    config: {
+                                        params: {
+                                            vectors: {
+                                                size: 512,
+                                                distance: 'Cosine',
+                                                multivector_config: {
+                                                    comparator: 'max_sim',
+                                                },
+                                            },
+                                        },
+                                    },
+                                },
+                            }),
+                        );
+                    }
+                    if (
+                        url.includes(`/collections/${collection}/index?`) &&
+                        init?.method === 'PUT'
+                    ) {
+                        return new Response('{}');
+                    }
+                    if (url === 'http://qdrant.test/aliases') {
+                        return new Response(
+                            JSON.stringify({
+                                result: {
+                                    aliases: [
+                                        {
+                                            alias_name: alias,
+                                            collection_name: collection,
+                                        },
+                                    ],
+                                },
+                            }),
+                        );
+                    }
+                    if (url === `${queryUrl}/batch` && mode === 'details') {
+                        const matching = {
+                            id: firstId,
+                            score: 0.81,
+                            payload: {
+                                catalogRevision: '17',
+                                modelVersion,
+                                preprocessVersion,
+                                indexable: true,
+                                imageFingerprint: 'a'.repeat(64),
+                            },
+                        };
+                        // Gallery thứ hai thay revision giữa hai lượt đọc nên không được gắn điểm chi tiết.
+                        const stale = {
+                            ...matching,
+                            id: secondId,
+                            payload: {
+                                ...matching.payload,
+                                catalogRevision: '20',
+                                imageFingerprint: 'c'.repeat(64),
+                            },
+                        };
+                        return Response.json({
+                            result: [
+                                { points: [matching, stale] },
+                                {
+                                    points: [
+                                        { ...matching, score: 0.76 },
+                                        stale,
+                                    ],
+                                },
+                            ],
+                        });
+                    }
+                    if (url === queryUrl) {
+                        return new Response(
+                            JSON.stringify({
+                                result: {
+                                    points: [
+                                        {
+                                            id: '10000000-0000-4000-8000-000000000001',
+                                            score: 0.91,
+                                            payload: {
+                                                catalogRevision: '17',
+                                                modelVersion,
+                                                preprocessVersion,
+                                                indexable: true,
+                                                imageFingerprint: 'a'.repeat(
+                                                    64,
+                                                ),
+                                            },
+                                        },
+                                        {
+                                            id: '10000000-0000-4000-8000-000000000002',
+                                            score: 0.89,
+                                            payload: {
+                                                catalogRevision: '18',
+                                                modelVersion,
+                                                preprocessVersion,
+                                                indexable: false,
+                                                imageFingerprint: 'b'.repeat(
+                                                    64,
+                                                ),
+                                            },
+                                        },
+                                        {
+                                            id: '10000000-0000-4000-8000-000000000003',
+                                            score: 0.75,
+                                            payload: {
+                                                catalogRevision: '19',
+                                                modelVersion,
+                                                preprocessVersion,
+                                                indexable: true,
+                                                imageFingerprint: 'c'.repeat(
+                                                    64,
+                                                ),
+                                            },
+                                        },
+                                        {
+                                            id: '10000000-0000-4000-8000-000000000004',
+                                            score: 0.749,
+                                            payload: {
+                                                catalogRevision: '20',
+                                                modelVersion,
+                                                preprocessVersion,
+                                                indexable: true,
+                                                imageFingerprint: 'd'.repeat(
+                                                    64,
+                                                ),
+                                            },
+                                        },
+                                    ],
+                                },
+                            }),
+                        );
+                    }
+                    return new Response('{}', { status: 500 });
+                });
+            const config = {
+                get: (key: string, fallback?: string) =>
+                    ({
+                        QDRANT_URL: 'http://qdrant.test',
+                        IMAGE_QDRANT_COLLECTION_ALIAS: alias,
+                        IMAGE_QDRANT_COLLECTION_VERSION: '2',
+                        IMAGE_SEARCH_MODEL_VERSION: modelVersion,
+                    })[key] ?? fallback,
+            } as ConfigService;
+            const target = new ImageVectorIndexService(config);
+
+            try {
+                const candidates = await target.searchCandidates({
+                    modelVersion,
+                    preprocessVersion,
+                    vector,
+                    ...(mode === 'strong' ? { strongMatchRequired: true } : {}),
+                    ...(mode === 'base' || mode === 'strong'
+                        ? {}
+                        : { detailVectors: [vector, otherVector] }),
+                    limit: 20,
+                });
+
+                expect(candidates).toEqual([
+                    {
+                        productId: firstId,
+                        catalogRevision: '17',
+                        imageFingerprint: 'a'.repeat(64),
+                        rank: 1,
+                        similarityScore: 0.91,
+                        ...(mode === 'details'
+                            ? { detailScores: [0.81, 0.76] }
+                            : {}),
+                    },
+                    ...(mode === 'strong'
+                        ? []
+                        : [
+                              {
+                                  productId: secondId,
+                                  catalogRevision: '19',
+                                  imageFingerprint: 'c'.repeat(64),
+                                  rank: 2,
+                                  similarityScore: 0.75,
+                              },
+                          ]),
+                ]);
+                const searchCall = fetchMock.mock.calls.find(
+                    ([input]) => String(input) === queryUrl,
+                );
+                const requestBody = JSON.parse(
+                    String(searchCall?.[1]?.body),
+                ) as Record<string, unknown>;
+                expect(requestBody.query).toEqual([
+                    [1, ...Array<number>(511).fill(0)],
+                ]);
+                const batchCall = fetchMock.mock.calls.find(
+                    ([input]) => String(input) === `${queryUrl}/batch`,
+                );
+                // Cả hai vùng chỉ được so với hai ID đã thỏa điều kiện của lần tìm toàn ảnh.
+                if (mode === 'details' || mode === 'detail-error') {
+                    expect(JSON.parse(String(batchCall?.[1]?.body))).toEqual({
+                        searches: [vector, otherVector].map((detailVector) =>
+                            expect.objectContaining({
+                                query: [detailVector],
+                                filter: {
+                                    must: [{ has_id: [firstId, secondId] }],
+                                },
+                                limit: 2,
+                                with_vector: false,
+                            }),
+                        ),
+                    });
+                } else {
+                    expect(batchCall).toBeUndefined();
+                }
+                expect(requestBody.filter).toEqual({
+                    must: [
+                        { key: 'modelVersion', match: { value: modelVersion } },
+                        {
+                            key: 'preprocessVersion',
+                            match: { value: preprocessVersion },
+                        },
+                        { key: 'indexable', match: { value: true } },
+                    ],
+                });
+                const payloadIndexCalls = fetchMock.mock.calls.filter(
+                    ([input, init]) =>
+                        String(input).includes(
+                            `/collections/${collection}/index?wait=true`,
+                        ) && init?.method === 'PUT',
+                );
+                expect(
+                    payloadIndexCalls.map(([, init]) =>
+                        JSON.parse(String(init?.body)),
+                    ),
+                ).toEqual([]);
+            } finally {
+                fetchMock.mockRestore();
+            }
+        },
+    );
+});

@@ -1,0 +1,647 @@
+// Qdrant adapter sở hữu collection ảnh riêng 512 chiều; không ghi/đọc collection text 1536 chiều.
+
+import { Injectable, ServiceUnavailableException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { createHash } from 'node:crypto';
+import { IMAGE_SEARCH_MAX_PRODUCT_IMAGES } from '@common/kafka/events/recommendation.events';
+import type { CatalogImageVectorIndexPort } from '@/modules/catalog/image-index/application/ports/image-index.ports';
+import {
+    IMAGE_SEARCH_PREPROCESS_VERSION,
+    type CatalogImageSearchCandidate,
+    type CatalogImageSearchQuery,
+} from '@/modules/catalog/image-index/application/types/image-index.type';
+
+const IMAGE_VECTOR_DIMENSIONS = 512;
+const QDRANT_TIMEOUT_MS = 2_000;
+interface ImagePointPayload {
+    catalogRevision?: string;
+    modelVersion?: string;
+    preprocessVersion?: string;
+    indexable?: boolean;
+    imageFingerprint?: string;
+}
+
+interface ImageSearchPoint {
+    id?: string | number;
+    score?: number;
+    payload?: ImagePointPayload;
+}
+
+type ScoredImageCandidate = CatalogImageSearchCandidate & {
+    similarityScore: number;
+};
+
+interface ImageCollectionState {
+    result?: {
+        config?: {
+            params?: {
+                vectors?: {
+                    size?: number;
+                    distance?: string;
+                    multivector_config?: { comparator?: string };
+                };
+            };
+        };
+        payload_schema?: Record<string, { data_type?: string }>;
+    };
+}
+
+@Injectable()
+export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
+    private readonly baseUrl: string;
+    private readonly apiKey?: string;
+    private readonly alias: string;
+    private readonly physicalCollection: string;
+    private readonly modelVersion: string;
+    private readonly minimumSimilarityScore: number;
+    private readonly preprocessVersion = IMAGE_SEARCH_PREPROCESS_VERSION;
+    private initialized = false;
+    private initializing?: Promise<void>;
+
+    // Tách cấu hình ngưỡng ảnh khỏi ranking chữ; chỉ nhận điểm cosine hữu hạn trong [0, 1].
+    constructor(config: ConfigService) {
+        this.baseUrl = config
+            .get<string>('QDRANT_URL', 'http://localhost:6333')
+            .replace(/\/$/, '');
+        this.apiKey = config.get<string>('QDRANT_API_KEY')?.trim() || undefined;
+        this.alias = config.get<string>(
+            'IMAGE_QDRANT_COLLECTION_ALIAS',
+            'recommendation_product_image_embeddings_current',
+        );
+        const version = config.get<string>(
+            'IMAGE_QDRANT_COLLECTION_VERSION',
+            '2',
+        );
+        if (!/^[a-zA-Z0-9_-]{1,32}$/.test(version)) {
+            throw new Error('IMAGE_QDRANT_COLLECTION_VERSION_INVALID');
+        }
+        if (!/^[a-zA-Z0-9_-]{1,160}$/.test(this.alias)) {
+            throw new Error('IMAGE_QDRANT_COLLECTION_ALIAS_INVALID');
+        }
+        this.modelVersion = config.get<string>(
+            'IMAGE_SEARCH_MODEL_VERSION',
+            'pe-core-s16-384-r255fa76e',
+        );
+        if (!this.modelVersion.trim()) {
+            throw new Error('IMAGE_SEARCH_MODEL_VERSION_INVALID');
+        }
+        const minimumSimilarityScoreValue = config
+            .get<string>('IMAGE_SEARCH_MIN_SIMILARITY_SCORE', '0.75')
+            .trim();
+        const minimumSimilarityScore = Number(minimumSimilarityScoreValue);
+        // Cấu hình sai phải làm service fail sớm thay vì âm thầm mở rộng kết quả nhiễu.
+        if (
+            !minimumSimilarityScoreValue ||
+            !Number.isFinite(minimumSimilarityScore) ||
+            minimumSimilarityScore < 0 ||
+            minimumSimilarityScore > 1
+        ) {
+            throw new Error('IMAGE_SEARCH_MIN_SIMILARITY_SCORE_INVALID');
+        }
+        this.minimumSimilarityScore = minimumSimilarityScore;
+        // Tên collection đổi tự động theo model, preprocessing và dimension để cấu hình thủ công không trộn vector space.
+        const vectorSpaceFingerprint = createHash('sha256')
+            .update(
+                `${this.modelVersion}:${this.preprocessVersion}:${IMAGE_VECTOR_DIMENSIONS}`,
+            )
+            .digest('hex')
+            .slice(0, 12);
+        this.physicalCollection = `${this.alias}_v${version}_${vectorSpaceFingerprint}`;
+    }
+
+    // Khởi tạo collection/alias idempotent và từ chối dimension/model rollout không khớp.
+    async ensureReady(): Promise<void> {
+        if (this.initialized) return;
+        if (this.initializing) return this.initializing;
+        this.initializing = this.initialize().finally(() => {
+            this.initializing = undefined;
+        });
+        return this.initializing;
+    }
+
+    // Tái dùng point cùng gallery và model, cập nhật revision khi metadata catalog đổi.
+    async isCurrent(
+        productId: string,
+        catalogRevision: string,
+        imageFingerprint: string,
+    ): Promise<boolean> {
+        const payload = await this.getPointPayload(productId);
+        if (
+            !payload ||
+            !this.matchesReusableImagePoint(payload, imageFingerprint) ||
+            !payload.catalogRevision ||
+            !/^\d{1,19}$/.test(payload.catalogRevision)
+        ) {
+            return false;
+        }
+        const currentRevision = BigInt(payload.catalogRevision);
+        const requestedRevision = BigInt(catalogRevision);
+        if (currentRevision >= requestedRevision) return true;
+
+        // Khóa revision và fingerprint bằng các field đã có index trong Qdrant strict mode.
+        const response = await this.request(
+            `/collections/${encodeURIComponent(this.physicalCollection)}/points/payload?wait=true`,
+            {
+                method: 'POST',
+                body: JSON.stringify({
+                    filter: {
+                        must: [
+                            { has_id: [productId] },
+                            {
+                                key: 'catalogRevision',
+                                match: { value: payload.catalogRevision },
+                            },
+                            {
+                                key: 'imageFingerprint',
+                                match: { value: imageFingerprint },
+                            },
+                            {
+                                key: 'modelVersion',
+                                match: { value: this.modelVersion },
+                            },
+                            {
+                                key: 'preprocessVersion',
+                                match: { value: this.preprocessVersion },
+                            },
+                            { key: 'indexable', match: { value: true } },
+                        ],
+                    },
+                    payload: { catalogRevision },
+                }),
+            },
+        );
+        if (!response.ok) {
+            throw new ServiceUnavailableException(
+                `QDRANT_IMAGE_REVISION_REFRESH_FAILED_${response.status}`,
+            );
+        }
+        const refreshedPayload = await this.getPointPayload(productId);
+        return (
+            this.matchesReusableImagePoint(
+                refreshedPayload,
+                imageFingerprint,
+            ) &&
+            typeof refreshedPayload?.catalogRevision === 'string' &&
+            /^\d{1,19}$/.test(refreshedPayload.catalogRevision) &&
+            BigInt(refreshedPayload.catalogRevision) >= requestedRevision
+        );
+    }
+
+    // Chặn revision cũ và xác thực toàn bộ vector trước khi ghi gallery.
+    async upsertImage(
+        productId: string,
+        catalogRevision: string,
+        imageFingerprint: string,
+        vectors: number[][],
+    ): Promise<boolean> {
+        await this.ensureReady();
+        const current = await this.getPointPayload(productId);
+        if (
+            current?.catalogRevision &&
+            BigInt(current.catalogRevision) > BigInt(catalogRevision)
+        ) {
+            return false;
+        }
+        // Mỗi product giữ ít nhất ảnh đại diện và tối đa năm góc chụp cùng vector space.
+        if (
+            !Array.isArray(vectors) ||
+            vectors.length < 1 ||
+            vectors.length > IMAGE_SEARCH_MAX_PRODUCT_IMAGES
+        ) {
+            throw new ServiceUnavailableException('IMAGE_VECTOR_INVALID');
+        }
+        for (const vector of vectors) {
+            // Chặn chiều, NaN và vector không unit-normalized trước khi ghi bất kỳ point nào vào Qdrant.
+            if (
+                !Array.isArray(vector) ||
+                vector.length !== IMAGE_VECTOR_DIMENSIONS ||
+                vector.some((value) => !Number.isFinite(value))
+            ) {
+                throw new ServiceUnavailableException('IMAGE_VECTOR_INVALID');
+            }
+            const vectorNorm = Math.sqrt(
+                vector.reduce((sum, value) => sum + value * value, 0),
+            );
+            if (
+                !Number.isFinite(vectorNorm) ||
+                Math.abs(vectorNorm - 1) > 0.01
+            ) {
+                throw new ServiceUnavailableException(
+                    'IMAGE_VECTOR_NORMALIZATION_INVALID',
+                );
+            }
+        }
+        const response = await this.request(
+            `/collections/${encodeURIComponent(this.physicalCollection)}/points?wait=true`,
+            {
+                method: 'PUT',
+                body: JSON.stringify({
+                    points: [
+                        {
+                            id: productId,
+                            vector: vectors,
+                            payload: {
+                                catalogRevision,
+                                modelVersion: this.modelVersion,
+                                preprocessVersion: this.preprocessVersion,
+                                indexable: true,
+                                imageFingerprint,
+                            },
+                        },
+                    ],
+                }),
+            },
+        );
+        if (!response.ok) {
+            throw new ServiceUnavailableException(
+                `QDRANT_IMAGE_UPSERT_FAILED_${response.status}`,
+            );
+        }
+        return true;
+    }
+
+    // Ghi tombstone trên point còn tồn để sự kiện inactive/xóa không xóa revision fence.
+    async markNotIndexable(
+        productId: string,
+        catalogRevision: string,
+    ): Promise<boolean> {
+        await this.ensureReady();
+        const current = await this.getPointPayload(productId);
+        if (!current) return false;
+        if (
+            current.catalogRevision &&
+            BigInt(current.catalogRevision) > BigInt(catalogRevision)
+        ) {
+            return false;
+        }
+        const response = await this.request(
+            `/collections/${encodeURIComponent(this.physicalCollection)}/points/payload?wait=true`,
+            {
+                method: 'POST',
+                body: JSON.stringify({
+                    points: [productId],
+                    payload: {
+                        catalogRevision,
+                        modelVersion: this.modelVersion,
+                        preprocessVersion: this.preprocessVersion,
+                        indexable: false,
+                        imageFingerprint: null,
+                    },
+                }),
+            },
+        );
+        if (!response.ok) {
+            throw new ServiceUnavailableException(
+                `QDRANT_IMAGE_TOMBSTONE_FAILED_${response.status}`,
+            );
+        }
+        return true;
+    }
+
+    // Kiểm tra input trước I/O và chỉ đọc collection đã promote.
+    // Giữ điểm cosine cùng thứ hạng để Product tính lại ngưỡng sau khi xác minh catalog và áp bộ lọc.
+    async searchCandidates(
+        query: CatalogImageSearchQuery,
+    ): Promise<CatalogImageSearchCandidate[]> {
+        if (
+            query.modelVersion !== this.modelVersion ||
+            query.preprocessVersion !== this.preprocessVersion ||
+            query.vector.length !== IMAGE_VECTOR_DIMENSIONS ||
+            query.vector.some((value) => !Number.isFinite(value)) ||
+            !Number.isInteger(query.limit) ||
+            query.limit < 1 ||
+            query.limit > 500
+        ) {
+            throw new ServiceUnavailableException(
+                'IMAGE_SEARCH_VECTOR_CONTRACT_MISMATCH',
+            );
+        }
+        const norm = Math.sqrt(
+            query.vector.reduce((sum, value) => sum + value * value, 0),
+        );
+        if (!Number.isFinite(norm) || Math.abs(norm - 1) > 0.01) {
+            throw new ServiceUnavailableException(
+                'IMAGE_SEARCH_VECTOR_NORMALIZATION_MISMATCH',
+            );
+        }
+        await this.assertSearchReady();
+        const floor = this.minimumSimilarityScore;
+        const response = await this.request(
+            `/collections/${encodeURIComponent(this.physicalCollection)}/points/query`,
+            {
+                method: 'POST',
+                body: JSON.stringify(
+                    this.imageQuery(query.vector, query.limit),
+                ),
+            },
+        );
+        if (!response.ok) {
+            throw new ServiceUnavailableException(
+                `QDRANT_IMAGE_SEARCH_FAILED_${response.status}`,
+            );
+        }
+        const body = (await response.json()) as {
+            result?: { points?: ImageSearchPoint[] };
+        };
+        if (!Array.isArray(body.result?.points)) {
+            throw new ServiceUnavailableException(
+                'QDRANT_IMAGE_SEARCH_RESPONSE_INVALID',
+            );
+        }
+        return this.readImageCandidates(body.result.points, floor);
+    }
+
+    // Một vector truy vấn trong ma trận lấy cosine tốt nhất của gallery cùng model.
+    private imageQuery(vector: number[], limit: number) {
+        return {
+            query: [vector],
+            limit,
+            with_payload: true,
+            with_vector: false,
+            filter: {
+                must: [
+                    {
+                        key: 'modelVersion',
+                        match: { value: this.modelVersion },
+                    },
+                    {
+                        key: 'preprocessVersion',
+                        match: { value: this.preprocessVersion },
+                    },
+                    { key: 'indexable', match: { value: true } },
+                ],
+            },
+        };
+    }
+
+    // Chỉ nhận point đúng model, fingerprint, revision và cosine hữu hạn. Giữ thứ tự Qdrant sau khi lọc.
+    private readImageCandidates(
+        points: ImageSearchPoint[],
+        floor: number,
+    ): ScoredImageCandidate[] {
+        const candidates: ScoredImageCandidate[] = [];
+        const seenIds = new Set<string>();
+        for (const hit of points) {
+            const productId = typeof hit.id === 'string' ? hit.id : '';
+            const score = hit.score;
+            const revision = hit.payload?.catalogRevision;
+            const fingerprint = hit.payload?.imageFingerprint;
+            if (
+                !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+                    productId,
+                ) ||
+                seenIds.has(productId) ||
+                typeof score !== 'number' ||
+                !Number.isFinite(score) ||
+                Math.abs(score) > 1.00001 ||
+                typeof revision !== 'string' ||
+                !/^\d{1,19}$/.test(revision) ||
+                typeof fingerprint !== 'string' ||
+                !/^[0-9a-f]{64}$/i.test(fingerprint) ||
+                hit.payload?.indexable !== true ||
+                hit.payload.modelVersion !== this.modelVersion ||
+                hit.payload.preprocessVersion !== this.preprocessVersion
+            ) {
+                continue;
+            }
+            // Chỉ so ngưỡng trong cùng image vector space; vector chữ được hợp nhất riêng ở Product Service.
+            if (score < floor) continue;
+            seenIds.add(productId);
+            candidates.push({
+                productId,
+                catalogRevision: revision,
+                imageFingerprint: fingerprint,
+                rank: candidates.length + 1,
+                // Tích vô hướng float32 có thể vượt 1 rất nhẹ khi hai ảnh trùng nhau.
+                similarityScore: Math.max(-1, Math.min(1, score)),
+            });
+        }
+        return candidates;
+    }
+
+    // Alias là ranh giới rollout: collection mới chưa promote không được trả kết quả rỗng như đã sẵn sàng.
+    // Chỉ GET metadata, không tạo collection, payload index hay chuyển alias; lỗi đi qua fallback hiện có.
+    private async assertSearchReady(): Promise<void> {
+        const response = await this.request('/aliases');
+        if (!response.ok) {
+            throw new ServiceUnavailableException(
+                `QDRANT_IMAGE_ALIAS_LIST_FAILED_${response.status}`,
+            );
+        }
+        const body = (await response.json()) as {
+            result?: {
+                aliases?: Array<{
+                    alias_name: string;
+                    collection_name: string;
+                }>;
+            };
+        };
+        const activeCollection = body.result?.aliases?.find(
+            (alias) => alias.alias_name === this.alias,
+        )?.collection_name;
+        if (activeCollection !== this.physicalCollection) {
+            throw new ServiceUnavailableException(
+                'QDRANT_IMAGE_INDEX_NOT_PROMOTED',
+            );
+        }
+        // Khóa collection vật lý đã xác minh để alias đổi giữa request không trộn schema/model.
+        const collectionResponse = await this.request(
+            `/collections/${encodeURIComponent(this.physicalCollection)}`,
+        );
+        if (!collectionResponse.ok) {
+            throw new ServiceUnavailableException(
+                `QDRANT_IMAGE_COLLECTION_UNAVAILABLE_${collectionResponse.status}`,
+            );
+        }
+        this.assertCollectionSchema(
+            (await collectionResponse.json()) as ImageCollectionState,
+        );
+    }
+
+    // Cả read và write phải dùng cùng Cosine/MaxSim 512 chiều trước khi nhận hoặc ghi vector.
+    private assertCollectionSchema(collection: ImageCollectionState): void {
+        const vectors = collection.result?.config?.params?.vectors;
+        if (
+            vectors?.size !== IMAGE_VECTOR_DIMENSIONS ||
+            vectors.distance !== 'Cosine' ||
+            vectors.multivector_config?.comparator !== 'max_sim'
+        ) {
+            throw new ServiceUnavailableException(
+                'QDRANT_IMAGE_COLLECTION_SCHEMA_MISMATCH',
+            );
+        }
+    }
+
+    // Tạo collection physical; alias mới chỉ được tạo lần đầu, còn rollout giữ alias cũ cho tới khi operator xác nhận.
+    private async initialize(): Promise<void> {
+        const collectionPath = `/collections/${encodeURIComponent(this.physicalCollection)}`;
+        let collectionResponse = await this.request(collectionPath);
+        if (collectionResponse.status === 404) {
+            collectionResponse = await this.request(collectionPath, {
+                method: 'PUT',
+                body: JSON.stringify({
+                    vectors: {
+                        size: IMAGE_VECTOR_DIMENSIONS,
+                        distance: 'Cosine',
+                        multivector_config: { comparator: 'max_sim' },
+                    },
+                }),
+            });
+            if (!collectionResponse.ok) {
+                throw new ServiceUnavailableException(
+                    `QDRANT_IMAGE_COLLECTION_CREATE_FAILED_${collectionResponse.status}`,
+                );
+            }
+            collectionResponse = await this.request(collectionPath);
+        }
+        if (!collectionResponse.ok) {
+            throw new ServiceUnavailableException(
+                `QDRANT_IMAGE_COLLECTION_UNAVAILABLE_${collectionResponse.status}`,
+            );
+        }
+        const collection =
+            (await collectionResponse.json()) as ImageCollectionState;
+        this.assertCollectionSchema(collection);
+
+        await this.ensurePayloadIndexes(
+            collection.result?.payload_schema ?? {},
+        );
+
+        // Qdrant liệt kê alias qua GET /aliases.
+        // /collections/aliases chỉ nhận POST để cập nhật alias.
+        const aliasesResponse = await this.request('/aliases');
+        if (!aliasesResponse.ok) {
+            throw new ServiceUnavailableException(
+                `QDRANT_IMAGE_ALIAS_LIST_FAILED_${aliasesResponse.status}`,
+            );
+        }
+        const aliasesBody = (await aliasesResponse.json()) as {
+            result?: {
+                aliases?: Array<{
+                    alias_name?: string;
+                    collection_name?: string;
+                }>;
+            };
+        };
+        const currentAlias = aliasesBody.result?.aliases?.find(
+            (alias) => alias.alias_name === this.alias,
+        );
+        if (currentAlias?.collection_name === this.physicalCollection) {
+            this.initialized = true;
+            return;
+        }
+        // Không chuyển traffic khi collection version mới còn đang backfill; ghi physical cho tới lúc operator promote.
+        if (currentAlias) {
+            this.initialized = true;
+            return;
+        }
+        const actions: Array<Record<string, unknown>> = [
+            {
+                create_alias: {
+                    collection_name: this.physicalCollection,
+                    alias_name: this.alias,
+                },
+            },
+        ];
+        const updateResponse = await this.request('/collections/aliases', {
+            method: 'POST',
+            body: JSON.stringify({ actions }),
+        });
+        if (!updateResponse.ok) {
+            throw new ServiceUnavailableException(
+                `QDRANT_IMAGE_ALIAS_UPDATE_FAILED_${updateResponse.status}`,
+            );
+        }
+        this.initialized = true;
+    }
+
+    // Strict mode của Qdrant yêu cầu index cho mọi payload filter; schema nhỏ này khóa đúng field query cần dùng.
+    private async ensurePayloadIndexes(
+        payloadSchema: Record<string, { data_type?: string }>,
+    ): Promise<void> {
+        const indexes: Array<{
+            fieldName: string;
+            fieldSchema: 'keyword' | 'bool';
+        }> = [
+            { fieldName: 'catalogRevision', fieldSchema: 'keyword' },
+            { fieldName: 'imageFingerprint', fieldSchema: 'keyword' },
+            { fieldName: 'modelVersion', fieldSchema: 'keyword' },
+            { fieldName: 'preprocessVersion', fieldSchema: 'keyword' },
+            { fieldName: 'indexable', fieldSchema: 'bool' },
+        ];
+        for (const index of indexes) {
+            const currentSchema = payloadSchema[index.fieldName]?.data_type;
+            if (currentSchema === index.fieldSchema) continue;
+            if (currentSchema) {
+                throw new ServiceUnavailableException(
+                    'QDRANT_IMAGE_PAYLOAD_INDEX_SCHEMA_MISMATCH',
+                );
+            }
+            const response = await this.request(
+                `/collections/${encodeURIComponent(this.physicalCollection)}/index?wait=true`,
+                {
+                    method: 'PUT',
+                    body: JSON.stringify({
+                        field_name: index.fieldName,
+                        field_schema: index.fieldSchema,
+                    }),
+                },
+            );
+            if (!response.ok) {
+                throw new ServiceUnavailableException(
+                    `QDRANT_IMAGE_PAYLOAD_INDEX_FAILED_${index.fieldName}_${response.status}`,
+                );
+            }
+        }
+    }
+
+    // Tải metadata để kiểm tra revision mà không đưa vector về Node.
+    private async getPointPayload(
+        productId: string,
+    ): Promise<ImagePointPayload | null> {
+        await this.ensureReady();
+        const response = await this.request(
+            `/collections/${encodeURIComponent(this.physicalCollection)}/points/${encodeURIComponent(productId)}?with_payload=true&with_vector=false`,
+        );
+        if (response.status === 404) return null;
+        if (!response.ok) {
+            throw new ServiceUnavailableException(
+                `QDRANT_IMAGE_POINT_READ_FAILED_${response.status}`,
+            );
+        }
+        const body = (await response.json()) as {
+            result?: { payload?: ImagePointPayload } | null;
+        };
+        return body.result?.payload ?? null;
+    }
+
+    // Chỉ giữ lại vector khi fingerprint gallery và hai version encoder còn khớp contract hiện hành.
+    private matchesReusableImagePoint(
+        payload: ImagePointPayload | null,
+        imageFingerprint: string,
+    ): boolean {
+        return (
+            payload?.indexable === true &&
+            payload.modelVersion === this.modelVersion &&
+            payload.preprocessVersion === this.preprocessVersion &&
+            payload.imageFingerprint === imageFingerprint
+        );
+    }
+
+    // Giới hạn mạng Qdrant và không đưa API key hoặc payload vào exception/log.
+    private request(
+        path: string,
+        init: RequestInit = {},
+        timeoutMs = QDRANT_TIMEOUT_MS,
+    ): Promise<Response> {
+        return fetch(`${this.baseUrl}${path}`, {
+            ...init,
+            headers: {
+                'content-type': 'application/json',
+                ...(this.apiKey ? { 'api-key': this.apiKey } : {}),
+                ...(init.headers ?? {}),
+            },
+            signal: AbortSignal.timeout(timeoutMs),
+        });
+    }
+}

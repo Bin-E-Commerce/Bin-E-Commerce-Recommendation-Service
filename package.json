@@ -16,6 +16,7 @@
         "ranking-criterion-7-quality-evaluate": "npm run build && node dist/services/recommendation-service/src/scripts/ranking-evaluation/criteria/evaluate-criterion-7-quality.js",
         "ranking-criterion-8-exploration-evaluate": "npm run build && node dist/services/recommendation-service/src/scripts/ranking-evaluation/criteria/evaluate-criterion-8-exploration.js",
         "ranking-criteria-3-8-evaluate": "npm run build && node dist/services/recommendation-service/src/scripts/ranking-evaluation/criteria/evaluate-criterion-3-semantic.js && node dist/services/recommendation-service/src/scripts/ranking-evaluation/criteria/evaluate-criterion-4-cobehavior.js && node dist/services/recommendation-service/src/scripts/ranking-evaluation/criteria/evaluate-criterion-5-popularity.js && node dist/services/recommendation-service/src/scripts/ranking-evaluation/criteria/evaluate-criterion-6-freshness.js && node dist/services/recommendation-service/src/scripts/ranking-evaluation/criteria/evaluate-criterion-7-quality.js && node dist/services/recommendation-service/src/scripts/ranking-evaluation/criteria/evaluate-criterion-8-exploration.js",
+        "image-search-evaluate": "npm run build && node dist/services/recommendation-service/src/scripts/image-search-evaluation/cli.js",
         "lint": "eslint src --ext .ts",
         "type-check": "tsc --noEmit",
         "test": "jest --passWithNoTests"

@@ -17,6 +17,8 @@ export const RECOMMENDATION_RELATION_DLQ_TOPIC =
     'recommendation.relations.dlq.v1';
 export const RECOMMENDATION_RELATION_GROUP = 'recommendation-relations-v1';
 export const RECOMMENDATION_EMBEDDING_GROUP = 'recommendation-embeddings-v1';
+export const RECOMMENDATION_IMAGE_INDEX_GROUP =
+    'recommendation-product-image-index-v1';
 export const DEFAULT_KAFKA_RETRY_ATTEMPTS = 3;
 export const DEFAULT_KAFKA_RETRY_BASE_DELAY_MS = 250;
 export const DEFAULT_KAFKA_RETRY_MAX_DELAY_MS = 5000;

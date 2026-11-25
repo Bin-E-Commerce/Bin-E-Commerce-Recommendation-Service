@@ -26,14 +26,16 @@ export class KafkaEventProcessor {
         private readonly metrics?: MetricsService,
     ) {}
 
-    // Event sai schema được đưa thẳng vào DLQ; lỗi xử lý hạ tầng được retry giới hạn để không block consumer vô hạn.
+    // Event sai schema vào DLQ. Consumer ảnh có thể giữ offset khi handler lỗi để broker phát lại sau khi dịch vụ phục hồi.
+    // Consumer thường vẫn dùng chính sách DLQ sau số lần thử hữu hạn để bảo toàn luồng hiện có.
     async process<T>(
         rawMessage: string,
         sourceTopic: string,
         dlqTopic: string,
         validate: EventValidator<T>,
         handler: (event: T) => Promise<void>,
-    ): Promise<void> {
+        options: { retryHandlerFailure?: boolean } = {},
+    ): Promise<'processed' | 'dead_lettered'> {
         let payload: unknown;
         try {
             payload = JSON.parse(rawMessage);
@@ -48,7 +50,7 @@ export class KafkaEventProcessor {
                 source: sourceTopic,
                 reason: 'invalid_json',
             });
-            return;
+            return 'dead_lettered';
         }
 
         let event: T;
@@ -65,14 +67,10 @@ export class KafkaEventProcessor {
                 source: sourceTopic,
                 reason: 'invalid_schema',
             });
-            return;
+            return 'dead_lettered';
         }
 
-        for (
-            let attempt = 1;
-            attempt <= DEFAULT_KAFKA_RETRY_ATTEMPTS;
-            attempt += 1
-        ) {
+        for (let attempt = 1; ; attempt += 1) {
             try {
                 await handler(event);
                 this.metrics?.increment(
@@ -82,10 +80,16 @@ export class KafkaEventProcessor {
                         status: 'success',
                     },
                 );
-                return;
+                return 'processed';
             } catch (error) {
-                const reason = this.getErrorMessage(error);
+                const reason = options.retryHandlerFailure
+                    ? error instanceof Error
+                        ? error.name
+                        : 'unknown'
+                    : this.getErrorMessage(error);
                 if (attempt === DEFAULT_KAFKA_RETRY_ATTEMPTS) {
+                    // Offset chỉ được commit nếu xử lý thành công hoặc event sai schema đã được ghi vào DLQ.
+                    if (options.retryHandlerFailure) throw error;
                     await this.publishDeadLetter(
                         dlqTopic,
                         sourceTopic,
@@ -98,7 +102,7 @@ export class KafkaEventProcessor {
                             source: sourceTopic,
                         },
                     );
-                    return;
+                    return 'dead_lettered';
                 }
                 await new Promise((resolve) =>
                     setTimeout(

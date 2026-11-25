@@ -21,6 +21,7 @@ import { ProductImageSnapshotClient } from '@/modules/catalog/image-index/applic
 import { MediaImageClient } from '@/modules/catalog/image-index/application/clients/catalog-media/media-image.client';
 import { AiImageEmbeddingClient } from '@/modules/catalog/image-index/application/clients/embedding/ai-image-embedding.client';
 import { ImageVectorIndexService } from '@/modules/catalog/image-index/infrastructure/repositories/vector-index/image-vector-index.service';
+import { CatalogImageIndexConsumerService } from '@/kafka/consumers/catalog-image/catalog-image-index-consumer.service';
 import {
     CATALOG_IMAGE_EMBEDDING_PORT,
     CATALOG_IMAGE_INDEX_CONFIGURATION,
@@ -66,6 +67,7 @@ import {
             useClass: ImageVectorIndexService,
         },
         CatalogImageIndexService,
+        CatalogImageIndexConsumerService,
         EmbeddingJobRepository,
         EmbeddingJobService,
         SemanticContentService,

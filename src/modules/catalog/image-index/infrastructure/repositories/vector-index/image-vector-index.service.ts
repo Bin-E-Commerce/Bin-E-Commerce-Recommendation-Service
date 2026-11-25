@@ -19,6 +19,7 @@ interface ImagePointPayload {
     preprocessVersion?: string;
     indexable?: boolean;
     imageFingerprint?: string;
+    indexedImageCount?: number;
 }
 
 interface ImageSearchPoint {
@@ -119,16 +120,23 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
         return this.initializing;
     }
 
-    // Tái dùng point cùng gallery và model, cập nhật revision khi metadata catalog đổi.
+    // Chỉ tái dùng point khi gallery, model và số vector cùng khớp snapshot.
+    // Point cũ thiếu số lượng thì đọc multivector một lần ở lượt kiểm tra đó.
+    // Gallery đủ vector chỉ cần cập nhật revision khi giá hoặc tồn kho thay đổi.
     async isCurrent(
         productId: string,
         catalogRevision: string,
         imageFingerprint: string,
+        expectedImageCount: number,
     ): Promise<boolean> {
-        const payload = await this.getPointPayload(productId);
+        const payload = await this.getGalleryPayload(
+            productId,
+            imageFingerprint,
+        );
         if (
             !payload ||
             !this.matchesReusableImagePoint(payload, imageFingerprint) ||
+            payload.indexedImageCount !== expectedImageCount ||
             !payload.catalogRevision ||
             !/^\d{1,19}$/.test(payload.catalogRevision)
         ) {
@@ -139,6 +147,7 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
         if (currentRevision >= requestedRevision) return true;
 
         // Khóa revision và fingerprint bằng các field đã có index trong Qdrant strict mode.
+        // Số vector chỉ dùng để xác nhận gallery đủ ở bước đọc metadata phía trên.
         const response = await this.request(
             `/collections/${encodeURIComponent(this.physicalCollection)}/points/payload?wait=true`,
             {
@@ -166,7 +175,10 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
                             { key: 'indexable', match: { value: true } },
                         ],
                     },
-                    payload: { catalogRevision },
+                    payload: {
+                        catalogRevision,
+                        indexedImageCount: expectedImageCount,
+                    },
                 }),
             },
         );
@@ -181,13 +193,15 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
                 refreshedPayload,
                 imageFingerprint,
             ) &&
+            refreshedPayload?.indexedImageCount === expectedImageCount &&
             typeof refreshedPayload?.catalogRevision === 'string' &&
             /^\d{1,19}$/.test(refreshedPayload.catalogRevision) &&
             BigInt(refreshedPayload.catalogRevision) >= requestedRevision
         );
     }
 
-    // Chặn revision cũ và xác thực toàn bộ vector trước khi ghi gallery.
+    // Chặn revision cũ và giữ point cùng gallery nếu lượt thử lại thu được ít vector hơn.
+    // Lưu số vector thật để lần sau còn nhận ra các ảnh chưa được lập chỉ mục.
     async upsertImage(
         productId: string,
         catalogRevision: string,
@@ -195,7 +209,10 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
         vectors: number[][],
     ): Promise<boolean> {
         await this.ensureReady();
-        const current = await this.getPointPayload(productId);
+        const current = await this.getGalleryPayload(
+            productId,
+            imageFingerprint,
+        );
         if (
             current?.catalogRevision &&
             BigInt(current.catalogRevision) > BigInt(catalogRevision)
@@ -231,6 +248,14 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
                 );
             }
         }
+        // Khi Media chập chờn, giữ kết quả tốt hơn cho cùng ảnh và model đã xác minh.
+        if (
+            current &&
+            this.matchesReusableImagePoint(current, imageFingerprint) &&
+            (current.indexedImageCount ?? 0) > vectors.length
+        ) {
+            return false;
+        }
         const response = await this.request(
             `/collections/${encodeURIComponent(this.physicalCollection)}/points?wait=true`,
             {
@@ -246,6 +271,7 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
                                 preprocessVersion: this.preprocessVersion,
                                 indexable: true,
                                 imageFingerprint,
+                                indexedImageCount: vectors.length,
                             },
                         },
                     ],
@@ -595,13 +621,32 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
         }
     }
 
-    // Tải metadata để kiểm tra revision mà không đưa vector về Node.
+    // Lấy số vector của gallery cũ từ Qdrant nếu metadata chưa có; chỉ dùng kết quả đọc khi fingerprint vẫn khớp.
+    private async getGalleryPayload(
+        productId: string,
+        imageFingerprint: string,
+    ): Promise<ImagePointPayload | null> {
+        const payload = await this.getPointPayload(productId);
+        if (!payload) return null;
+        // Point không cùng gallery chỉ cần revision để chặn ghi đè; point mới đủ metadata không cần tải vector.
+        if (
+            !this.matchesReusableImagePoint(payload, imageFingerprint) ||
+            payload.indexedImageCount !== undefined
+        ) {
+            return payload;
+        }
+        // Lần đọc sau là dữ liệu mới nhất; revision và fingerprint luôn đến từ cùng response với vector.
+        return this.getPointPayload(productId, true);
+    }
+
+    // Tải metadata phục vụ revision fence; chỉ đưa vector về Node cho point v2 cũ chưa ghi số lượng.
     private async getPointPayload(
         productId: string,
+        includeVector = false,
     ): Promise<ImagePointPayload | null> {
         await this.ensureReady();
         const response = await this.request(
-            `/collections/${encodeURIComponent(this.physicalCollection)}/points/${encodeURIComponent(productId)}?with_payload=true&with_vector=false`,
+            `/collections/${encodeURIComponent(this.physicalCollection)}/points/${encodeURIComponent(productId)}?with_payload=true&with_vector=${includeVector}`,
         );
         if (response.status === 404) return null;
         if (!response.ok) {
@@ -610,9 +655,17 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
             );
         }
         const body = (await response.json()) as {
-            result?: { payload?: ImagePointPayload } | null;
+            result?: { payload?: ImagePointPayload; vector?: unknown } | null;
         };
-        return body.result?.payload ?? null;
+        const payload = body.result?.payload;
+        if (!payload) return null;
+        // Multivector v2 dùng mảng vector không đặt tên; thiếu dữ liệu thì thử lập chỉ mục lại.
+        if (!includeVector || payload.indexedImageCount !== undefined)
+            return payload;
+        const vector = body.result?.vector;
+        return Array.isArray(vector) && vector.every(Array.isArray)
+            ? { ...payload, indexedImageCount: vector.length }
+            : payload;
     }
 
     // Chỉ giữ lại vector khi fingerprint gallery và hai version encoder còn khớp contract hiện hành.

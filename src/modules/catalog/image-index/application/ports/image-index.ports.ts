@@ -51,6 +51,7 @@ export interface CatalogImageVectorIndexPort {
         productId: string,
         catalogRevision: string,
         imageFingerprint: string,
+        expectedImageCount: number,
     ): Promise<boolean>;
     upsertImage(
         productId: string,

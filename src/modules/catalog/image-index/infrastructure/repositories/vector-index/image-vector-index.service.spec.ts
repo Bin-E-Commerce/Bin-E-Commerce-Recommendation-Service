@@ -135,6 +135,7 @@ describe('ImageVectorIndexService versioned rollout', () => {
             ).toMatchObject({
                 modelVersion,
                 preprocessVersion,
+                indexedImageCount: 2,
             });
             expect(
                 JSON.parse(String(upsertCall?.[1]?.body)).points[0].vector,
@@ -310,6 +311,177 @@ describe('ImageVectorIndexService versioned rollout', () => {
             fetchMock.mockRestore();
         }
     });
+
+    // Kiểm tra point mới và legacy: chỉ cập nhật revision nếu đủ hai vector như snapshot.
+    it.each([
+        { stored: true, count: 2, complete: true },
+        { stored: false, count: 2, complete: true },
+        { stored: true, count: 1, complete: false },
+        { stored: false, count: 1, complete: false },
+    ])(
+        'should reuse only a complete gallery ($stored, $count)',
+        async ({ stored, count, complete }) => {
+            const alias = 'recommendation_product_image_embeddings_current';
+            const modelVersion = 'pe-core-cache-test-v1';
+            const preprocessVersion = 'pe-core-image-transform-v1';
+            const fingerprint = createHash('sha256')
+                .update(`${modelVersion}:${preprocessVersion}:512`)
+                .digest('hex')
+                .slice(0, 12);
+            const collection = `${alias}_v2_${fingerprint}`;
+            const productId = '10000000-0000-4000-8000-000000000001';
+            const imageFingerprint = 'a'.repeat(64);
+            const payload: Record<string, unknown> = {
+                catalogRevision: '2',
+                modelVersion,
+                preprocessVersion,
+                indexable: true,
+                imageFingerprint,
+                ...(stored ? { indexedImageCount: count } : {}),
+            };
+            const fetchMock = jest
+                .spyOn(globalThis, 'fetch')
+                .mockImplementation(async (input, init) => {
+                    const url = String(input);
+                    if (
+                        url === `http://qdrant.test/collections/${collection}`
+                    ) {
+                        return new Response(
+                            JSON.stringify({
+                                result: {
+                                    config: {
+                                        params: {
+                                            vectors: {
+                                                size: 512,
+                                                distance: 'Cosine',
+                                                multivector_config: {
+                                                    comparator: 'max_sim',
+                                                },
+                                            },
+                                        },
+                                    },
+                                    payload_schema: {
+                                        catalogRevision: {
+                                            data_type: 'keyword',
+                                        },
+                                        imageFingerprint: {
+                                            data_type: 'keyword',
+                                        },
+                                        modelVersion: { data_type: 'keyword' },
+                                        preprocessVersion: {
+                                            data_type: 'keyword',
+                                        },
+                                        indexable: { data_type: 'bool' },
+                                    },
+                                },
+                            }),
+                        );
+                    }
+                    if (url === 'http://qdrant.test/aliases') {
+                        return new Response(
+                            JSON.stringify({
+                                result: {
+                                    aliases: [
+                                        {
+                                            alias_name: alias,
+                                            collection_name: collection,
+                                        },
+                                    ],
+                                },
+                            }),
+                        );
+                    }
+                    if (
+                        url ===
+                        `http://qdrant.test/collections/${collection}/points/${productId}?with_payload=true&with_vector=false`
+                    ) {
+                        return new Response(
+                            JSON.stringify({
+                                result: { payload: { ...payload } },
+                            }),
+                        );
+                    }
+                    if (url.endsWith('?with_payload=true&with_vector=true')) {
+                        return new Response(
+                            JSON.stringify({
+                                result: {
+                                    payload: { ...payload },
+                                    vector: Array.from(
+                                        { length: count },
+                                        () => [
+                                            1,
+                                            ...Array<number>(511).fill(0),
+                                        ],
+                                    ),
+                                },
+                            }),
+                        );
+                    }
+                    if (
+                        url ===
+                            `http://qdrant.test/collections/${collection}/points/payload?wait=true` &&
+                        init?.method === 'POST'
+                    ) {
+                        const body = JSON.parse(String(init.body)) as {
+                            filter?: { must?: Array<Record<string, unknown>> };
+                            payload?: Record<string, unknown>;
+                        };
+                        expect(body.filter?.must).toContainEqual({
+                            key: 'catalogRevision',
+                            match: { value: '2' },
+                        });
+                        expect(body.filter?.must).toContainEqual({
+                            key: 'imageFingerprint',
+                            match: { value: imageFingerprint },
+                        });
+                        // Qdrant strict mode chỉ nhận filter trên các field đã có index.
+                        expect(body.filter?.must).not.toContainEqual(
+                            expect.objectContaining({
+                                key: 'indexedImageCount',
+                            }),
+                        );
+                        expect(body.payload?.indexedImageCount).toBe(2);
+                        Object.assign(payload, body.payload);
+                        return new Response('{}');
+                    }
+                    return new Response('{}', { status: 500 });
+                });
+            const target = new ImageVectorIndexService({
+                get: (key: string, fallback?: string) =>
+                    ({
+                        QDRANT_URL: 'http://qdrant.test',
+                        IMAGE_QDRANT_COLLECTION_ALIAS: alias,
+                        IMAGE_QDRANT_COLLECTION_VERSION: '2',
+                        IMAGE_SEARCH_MODEL_VERSION: modelVersion,
+                    })[key] ?? fallback,
+            } as ConfigService);
+
+            try {
+                const current = await target.isCurrent(
+                    productId,
+                    '3',
+                    imageFingerprint,
+                    2,
+                );
+
+                expect(current).toBe(complete);
+                expect(payload.catalogRevision).toBe(complete ? '3' : '2');
+                expect(payload.imageFingerprint).toBe(imageFingerprint);
+                expect(
+                    fetchMock.mock.calls.some(([input]) =>
+                        String(input).includes('/points/payload?wait=true'),
+                    ),
+                ).toBe(complete);
+                expect(
+                    fetchMock.mock.calls.some(([input]) =>
+                        String(input).endsWith('&with_vector=true'),
+                    ),
+                ).toBe(!stored);
+            } finally {
+                fetchMock.mockRestore();
+            }
+        },
+    );
 
     // Collection chưa promote hoặc thiếu alias phải lỗi rõ ràng, tuyệt đối không tạo index khi tìm kiếm.
     it.each([null, 'old-single-image-collection'])(

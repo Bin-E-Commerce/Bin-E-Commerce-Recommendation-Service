@@ -6,6 +6,10 @@ import {
     Headers,
     HttpCode,
     HttpStatus,
+    Get,
+    Param,
+    ParseUUIDPipe,
+    NotFoundException,
     Post,
     UseGuards,
 } from '@nestjs/common';
@@ -16,7 +20,10 @@ import { VectorIndexService } from '@/modules/catalog/application/services/vecto
 import { SearchProductCandidatesDto } from '@/modules/catalog/presentation/dto/search-product-candidates.dto';
 import { CatalogImageBackfillDto } from '@/modules/catalog/presentation/dto/image-search/catalog-image-backfill.dto';
 import { CatalogImageIndexService } from '@/modules/catalog/image-index/application/services/catalog-image-index.service';
+import { CatalogImageSearchSessionService } from '@/modules/catalog/image-index/application/services/image-search-session.service';
 import { SearchImageCandidatesDto } from '@/modules/catalog/presentation/dto/image-search/search-image-candidates.dto';
+import { CreateCatalogImageSearchSessionDto } from '@/modules/catalog/presentation/dto/image-search/catalog-image-search-session.dto';
+import type { CatalogImageSearchCandidate } from '@/modules/catalog/image-index/application/types/image-index.type';
 
 @ApiTags('Recommendation - Internal Catalog')
 @Controller('recommendation/catalog')
@@ -25,6 +32,7 @@ export class CatalogController {
         private readonly catalogService: CatalogService,
         private readonly vectorIndexService: VectorIndexService,
         private readonly imageIndexService: CatalogImageIndexService,
+        private readonly imageSearchSessions: CatalogImageSearchSessionService,
     ) {}
 
     // Chạy initial sync có token nội bộ để nạp catalog hiện hữu trước khi Kafka catalog events hoạt động.
@@ -104,6 +112,60 @@ export class CatalogController {
     })
     searchImageCandidates(@Body() query: SearchImageCandidatesDto) {
         return this.imageIndexService.searchCandidates(query);
+    }
+
+    // Ghi metadata candidate vào Redis 10 phút để page/filter sau không cần upload hoặc embed ảnh lại.
+    @Post('image-search/sessions')
+    @HttpCode(HttpStatus.CREATED)
+    @UseGuards(InternalServiceTokenGuard)
+    @ApiOperation({
+        summary: 'Tạo session kết quả image search',
+        description:
+            'Lưu tối đa 500 candidate metadata trong Redis với TTL 600 giây.',
+    })
+    @ApiResponse({ status: 201, description: 'Trả searchId ngẫu nhiên.' })
+    @ApiResponse({
+        status: 401,
+        description: 'Thiếu hoặc sai internal service token.',
+    })
+    @ApiResponse({ status: 503, description: 'Session store không khả dụng.' })
+    async createImageSearchSession(
+        @Body() body: CreateCatalogImageSearchSessionDto,
+    ): Promise<{ searchId: string }> {
+        return {
+            searchId: await this.imageSearchSessions.create(body.candidates),
+        };
+    }
+
+    // 404 chỉ có nghĩa session hết TTL; lỗi Redis được adapter ánh xạ riêng thành 503.
+    @Get('image-search/sessions/:searchId')
+    @UseGuards(InternalServiceTokenGuard)
+    @ApiOperation({
+        summary: 'Đọc candidate session của image search',
+        description:
+            'Session hết hạn trả 404; candidate metadata không chứa ảnh hoặc giá/tồn kho.',
+    })
+    @ApiResponse({ status: 200, description: 'Danh sách candidate đã lưu.' })
+    @ApiResponse({
+        status: 404,
+        description: 'Session không tồn tại hoặc đã hết hạn.',
+    })
+    @ApiResponse({
+        status: 401,
+        description: 'Thiếu hoặc sai internal service token.',
+    })
+    @ApiResponse({
+        status: 503,
+        description: 'Session store không khả dụng hoặc dữ liệu cache sai.',
+    })
+    async getImageSearchSession(
+        @Param('searchId', ParseUUIDPipe) searchId: string,
+    ): Promise<{ candidates: CatalogImageSearchCandidate[] }> {
+        const candidates = await this.imageSearchSessions.get(searchId);
+        if (candidates === null) {
+            throw new NotFoundException('IMAGE_SEARCH_SESSION_EXPIRED');
+        }
+        return { candidates };
     }
 
     // Backfill chỉ chạy khi internal token hợp lệ, model sẵn sàng và giới hạn một request tối đa 25 sản phẩm.

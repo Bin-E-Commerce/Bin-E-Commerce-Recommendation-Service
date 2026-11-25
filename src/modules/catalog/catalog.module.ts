@@ -22,11 +22,14 @@ import { MediaImageClient } from '@/modules/catalog/image-index/application/clie
 import { AiImageEmbeddingClient } from '@/modules/catalog/image-index/application/clients/embedding/ai-image-embedding.client';
 import { ImageVectorIndexService } from '@/modules/catalog/image-index/infrastructure/repositories/vector-index/image-vector-index.service';
 import { CatalogImageIndexConsumerService } from '@/kafka/consumers/catalog-image/catalog-image-index-consumer.service';
+import { CatalogImageSearchSessionService } from '@/modules/catalog/image-index/application/services/image-search-session.service';
+import { CatalogImageSearchSessionRedis } from '@/modules/catalog/image-index/infrastructure/repositories/search-session/catalog-image-search-session.redis';
 import {
     CATALOG_IMAGE_EMBEDDING_PORT,
     CATALOG_IMAGE_INDEX_CONFIGURATION,
     CATALOG_IMAGE_MEDIA_PORT,
     CATALOG_IMAGE_PRODUCT_SNAPSHOT_PORT,
+    CATALOG_IMAGE_SEARCH_SESSION_PORT,
     CATALOG_IMAGE_VECTOR_INDEX_PORT,
 } from '@/modules/catalog/image-index/application/ports/image-index.ports';
 
@@ -67,6 +70,11 @@ import {
             useClass: ImageVectorIndexService,
         },
         CatalogImageIndexService,
+        CatalogImageSearchSessionService,
+        {
+            provide: CATALOG_IMAGE_SEARCH_SESSION_PORT,
+            useClass: CatalogImageSearchSessionRedis,
+        },
         CatalogImageIndexConsumerService,
         EmbeddingJobRepository,
         EmbeddingJobService,

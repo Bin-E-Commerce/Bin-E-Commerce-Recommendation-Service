@@ -71,3 +71,13 @@ export interface CatalogImageVectorIndexPort {
 export interface CatalogImageIndexConfiguration {
     enabled: boolean;
 }
+
+// Port session lưu candidate metadata có TTL; Redis lỗi phải khác cache miss để caller fallback đúng.
+export const CATALOG_IMAGE_SEARCH_SESSION_PORT = Symbol(
+    'CATALOG_IMAGE_SEARCH_SESSION_PORT',
+);
+
+export interface CatalogImageSearchSessionPort {
+    create(candidates: CatalogImageSearchCandidate[]): Promise<string>;
+    get(searchId: string): Promise<CatalogImageSearchCandidate[] | null>;
+}

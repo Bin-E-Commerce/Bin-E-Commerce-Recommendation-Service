@@ -9,7 +9,10 @@ import type { RecommendationCandidate } from '@/modules/recommendation/applicati
 
 type SplitName = 'train' | 'validation' | 'test';
 type MethodName =
-    'Project quality' | 'Mean rating' | 'Empirical Bayes' | 'Wilson 95%';
+    | 'Project quality'
+    | 'Mean rating'
+    | 'Empirical Bayes'
+    | 'Wilson 95%';
 type RandomSource = () => number;
 
 interface RatingEvent {

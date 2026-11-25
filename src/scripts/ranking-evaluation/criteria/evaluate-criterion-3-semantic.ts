@@ -16,7 +16,9 @@ type MethodName =
     | 'unweighted-centroid-cosine'
     | 'weighted-tfidf-cosine';
 type InteractionType =
-    'PRODUCT_VIEWED' | 'PRODUCT_CLICKED' | 'PRODUCT_ADDED_TO_CART';
+    | 'PRODUCT_VIEWED'
+    | 'PRODUCT_CLICKED'
+    | 'PRODUCT_ADDED_TO_CART';
 type RandomSource = () => number;
 
 interface SyntheticProduct {

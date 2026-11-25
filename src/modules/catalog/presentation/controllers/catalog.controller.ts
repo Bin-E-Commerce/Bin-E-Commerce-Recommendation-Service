@@ -14,6 +14,9 @@ import { InternalServiceTokenGuard } from '@/common/security/internal-service-to
 import { CatalogService } from '@/modules/catalog/application/services/catalog/catalog.service';
 import { VectorIndexService } from '@/modules/catalog/application/services/vector/vector-index.service';
 import { SearchProductCandidatesDto } from '@/modules/catalog/presentation/dto/search-product-candidates.dto';
+import { CatalogImageBackfillDto } from '@/modules/catalog/presentation/dto/image-search/catalog-image-backfill.dto';
+import { CatalogImageIndexService } from '@/modules/catalog/image-index/application/services/catalog-image-index.service';
+import { SearchImageCandidatesDto } from '@/modules/catalog/presentation/dto/image-search/search-image-candidates.dto';
 
 @ApiTags('Recommendation - Internal Catalog')
 @Controller('recommendation/catalog')
@@ -21,6 +24,7 @@ export class CatalogController {
     constructor(
         private readonly catalogService: CatalogService,
         private readonly vectorIndexService: VectorIndexService,
+        private readonly imageIndexService: CatalogImageIndexService,
     ) {}
 
     // Chạy initial sync có token nội bộ để nạp catalog hiện hữu trước khi Kafka catalog events hoạt động.
@@ -60,14 +64,73 @@ export class CatalogController {
         description:
             'Endpoint nội bộ nhận vector đã tạo ở AI Service, giới hạn top 60 và không lưu vector truy vấn.',
     })
-    @ApiResponse({ status: 200, description: 'Danh sách productId và cosine similarity.' })
-    @ApiResponse({ status: 401, description: 'Thiếu hoặc sai internal service token.' })
+    @ApiResponse({
+        status: 200,
+        description: 'Danh sách productId và cosine similarity.',
+    })
+    @ApiResponse({
+        status: 401,
+        description: 'Thiếu hoặc sai internal service token.',
+    })
     searchCandidates(@Body() query: SearchProductCandidatesDto) {
         return this.vectorIndexService.searchSimilarProducts(
             query.vector,
             query.limit,
             [],
             query.inStockOnly,
+        );
+    }
+
+    // Trả image candidates từ collection 512 chiều đã lọc model; Product xác minh revision và trạng thái hiện tại.
+    @Post('image-search/candidates')
+    @HttpCode(HttpStatus.OK)
+    @UseGuards(InternalServiceTokenGuard)
+    @ApiOperation({
+        summary: 'Tìm candidate catalog theo embedding ảnh',
+        description:
+            'Endpoint service-to-service nhận PE-Core image vector 512 chiều và trả tối đa 500 ID kèm revision/fingerprint.',
+    })
+    @ApiResponse({
+        status: 200,
+        description: 'Image candidates có rank ổn định.',
+    })
+    @ApiResponse({
+        status: 401,
+        description: 'Thiếu hoặc sai internal service token.',
+    })
+    @ApiResponse({
+        status: 503,
+        description: 'Model ảnh hoặc Qdrant chưa sẵn sàng.',
+    })
+    searchImageCandidates(@Body() query: SearchImageCandidatesDto) {
+        return this.imageIndexService.searchCandidates(query);
+    }
+
+    // Backfill chỉ chạy khi internal token hợp lệ, model sẵn sàng và giới hạn một request tối đa 25 sản phẩm.
+    @Post('image-index/backfill')
+    @HttpCode(HttpStatus.OK)
+    @UseGuards(InternalServiceTokenGuard)
+    @ApiOperation({
+        summary: 'Index một batch ảnh catalog vào Qdrant',
+        description:
+            'Endpoint nội bộ xử lý tối đa 25 sản phẩm theo cursor; gọi lại với nextCursor cho đến khi null.',
+    })
+    @ApiResponse({
+        status: 200,
+        description: 'Batch hoàn tất; trả processed, skipped và nextCursor.',
+    })
+    @ApiResponse({
+        status: 401,
+        description: 'Thiếu hoặc sai internal service token.',
+    })
+    @ApiResponse({
+        status: 503,
+        description: 'Model, Qdrant hoặc Product snapshot chưa sẵn sàng.',
+    })
+    backfillImageIndex(@Body() body: CatalogImageBackfillDto) {
+        return this.imageIndexService.backfill(
+            body?.afterProductId,
+            body?.limit ?? 25,
         );
     }
 }

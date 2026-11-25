@@ -1,6 +1,10 @@
 // Qdrant adapter sở hữu collection ảnh riêng 512 chiều; không ghi/đọc collection text 1536 chiều.
 
-import { Injectable, ServiceUnavailableException } from '@nestjs/common';
+import {
+    Injectable,
+    Logger,
+    ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHash } from 'node:crypto';
 import { IMAGE_SEARCH_MAX_PRODUCT_IMAGES } from '@common/kafka/events/recommendation.events';
@@ -13,6 +17,12 @@ import {
 
 const IMAGE_VECTOR_DIMENSIONS = 512;
 const QDRANT_TIMEOUT_MS = 2_000;
+const IMAGE_DETAIL_TIMEOUT_MS = 1_000;
+const MAX_IMAGE_DETAIL_CANDIDATES = 24;
+const STRONG_IMAGE_SIMILARITY_FLOOR = 0.8;
+const MIN_ROTATION_SIMILARITY = 0.82;
+const MIN_ROTATION_GAIN = 0.025;
+
 interface ImagePointPayload {
     catalogRevision?: string;
     modelVersion?: string;
@@ -49,6 +59,7 @@ interface ImageCollectionState {
 
 @Injectable()
 export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
+    private readonly logger = new Logger(ImageVectorIndexService.name);
     private readonly baseUrl: string;
     private readonly apiKey?: string;
     private readonly alias: string;
@@ -336,7 +347,11 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
             query.vector.some((value) => !Number.isFinite(value)) ||
             !Number.isInteger(query.limit) ||
             query.limit < 1 ||
-            query.limit > 500
+            query.limit > 500 ||
+            !this.isValidViewPair(query.detailVectors) ||
+            !this.isValidViewPair(query.rotationVectors) ||
+            (query.detailVectors !== undefined &&
+                query.rotationVectors !== undefined)
         ) {
             throw new ServiceUnavailableException(
                 'IMAGE_SEARCH_VECTOR_CONTRACT_MISMATCH',
@@ -351,7 +366,28 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
             );
         }
         await this.assertSearchReady();
-        const floor = this.minimumSimilarityScore;
+        const floor = query.strongMatchRequired
+            ? Math.max(
+                  this.minimumSimilarityScore,
+                  STRONG_IMAGE_SIMILARITY_FLOOR,
+              )
+            : this.minimumSimilarityScore;
+        // Ảnh dọc so đủ hai hướng trong một batch. Lỗi nhánh này vẫn cho phép tìm với vector gốc.
+        if (query.rotationVectors) {
+            try {
+                return await this.searchWithRotation(
+                    query.vector,
+                    query.rotationVectors,
+                    query.limit,
+                    floor,
+                );
+            } catch (error) {
+                this.logger.warn(
+                    `Catalog image rotation unavailable: ${error instanceof Error ? error.constructor.name : 'unknown'}`,
+                );
+            }
+        }
+
         const response = await this.request(
             `/collections/${encodeURIComponent(this.physicalCollection)}/points/query`,
             {
@@ -374,10 +410,23 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
                 'QDRANT_IMAGE_SEARCH_RESPONSE_INVALID',
             );
         }
-        return this.readImageCandidates(body.result.points, floor);
+        const candidates = this.readImageCandidates(body.result.points, floor);
+        // Tối đa 24 ứng viên được đối chiếu riêng. Các ứng viên về sau vẫn có thể qua bộ lọc catalog.
+        if (query.detailVectors && candidates.length > 1) {
+            const shortlist = candidates.slice(0, MAX_IMAGE_DETAIL_CANDIDATES);
+            try {
+                await this.addDetailScores(shortlist, query.detailVectors);
+            } catch (error) {
+                // Qdrant chậm hoặc response lỗi chỉ làm mất bằng chứng bổ sung, không làm rớt tìm kiếm toàn ảnh.
+                this.logger.warn(
+                    `Catalog image detail scores unavailable: ${error instanceof Error ? error.constructor.name : 'unknown'}`,
+                );
+            }
+        }
+        return candidates;
     }
 
-    // Một vector truy vấn trong ma trận lấy cosine tốt nhất của gallery cùng model.
+    // Mọi hướng dùng cùng schema và bộ lọc model; một vector trong ma trận lấy cosine tốt nhất của gallery.
     private imageQuery(vector: number[], limit: number) {
         return {
             query: [vector],
@@ -443,6 +492,214 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
             });
         }
         return candidates;
+    }
+
+    // Chỉ chọn góc xoay có điểm mạnh hơn rõ rệt và sản phẩm dẫn đầu cũng được điểm ảnh gốc xác nhận.
+    // Khi hai hướng đề xuất hai sản phẩm gần ngang nhau, giữ hướng gốc để tránh tự xoay ảnh chụp dọc hợp lệ.
+    private async searchWithRotation(
+        vector: number[],
+        rotations: [number[], number[]],
+        limit: number,
+        floor: number,
+    ): Promise<CatalogImageSearchCandidate[]> {
+        const response = await this.request(
+            `/collections/${encodeURIComponent(this.physicalCollection)}/points/query/batch`,
+            {
+                method: 'POST',
+                body: JSON.stringify({
+                    searches: [vector, ...rotations].map((view) =>
+                        this.imageQuery(view, limit),
+                    ),
+                }),
+            },
+        );
+        if (!response.ok)
+            throw new Error('QDRANT_IMAGE_ROTATION_SEARCH_FAILED');
+        const body = (await response.json()) as {
+            result?: Array<{ points?: ImageSearchPoint[] }>;
+        };
+        if (!Array.isArray(body.result) || body.result.length !== 3) {
+            throw new Error('QDRANT_IMAGE_ROTATION_RESPONSE_INVALID');
+        }
+        const [original, clockwise, counterclockwise] = body.result.map(
+            ({ points }) => {
+                if (!Array.isArray(points))
+                    throw new Error('QDRANT_IMAGE_ROTATION_RESPONSE_INVALID');
+                // Giữ điểm yếu để đối chiếu ứng viên đã vượt ngưỡng ở hướng chính, không dùng chúng để mở rộng kết quả.
+                return this.readImageCandidates(points, -1.00001);
+            },
+        );
+        if (!original || !clockwise || !counterclockwise) {
+            throw new Error('QDRANT_IMAGE_ROTATION_RESPONSE_INVALID');
+        }
+        const [preferred, other] =
+            (clockwise[0]?.similarityScore ?? -1) >=
+            (counterclockwise[0]?.similarityScore ?? -1)
+                ? [clockwise, counterclockwise]
+                : [counterclockwise, clockwise];
+        const best = preferred[0];
+        const rival = other[0];
+        const originalById = new Map(
+            original.map((candidate) => [candidate.productId, candidate]),
+        );
+        const originalBest = original[0];
+        if (
+            !best ||
+            best.productId === originalBest?.productId ||
+            best.similarityScore < Math.max(floor, MIN_ROTATION_SIMILARITY) ||
+            best.similarityScore - (originalBest?.similarityScore ?? 0) <
+                MIN_ROTATION_GAIN ||
+            (originalById.get(best.productId)?.similarityScore ?? 0) <
+                this.minimumSimilarityScore ||
+            (rival &&
+                rival.productId !== best.productId &&
+                best.similarityScore - rival.similarityScore <
+                    MIN_ROTATION_GAIN)
+        ) {
+            return original.filter(
+                (candidate) => candidate.similarityScore >= floor,
+            );
+        }
+
+        const otherById = new Map(
+            other.map((candidate) => [candidate.productId, candidate]),
+        );
+        return preferred
+            .filter((candidate) => candidate.similarityScore >= floor)
+            .map((candidate, index) => {
+                const base = originalById.get(candidate.productId);
+                const alternate = otherById.get(candidate.productId);
+                // Product áp cùng luật so bằng chứng phụ sau khi lọc catalog. Không ghép điểm từ gallery khác revision.
+                const evidence = [base, alternate].every(
+                    (view) =>
+                        view?.imageFingerprint === candidate.imageFingerprint &&
+                        view.catalogRevision === candidate.catalogRevision,
+                );
+                return {
+                    ...candidate,
+                    rank: index + 1,
+                    ...(evidence && base && alternate
+                        ? {
+                              detailScores: [
+                                  base.similarityScore,
+                                  alternate.similarityScore,
+                              ] as [number, number],
+                          }
+                        : {}),
+                };
+            });
+    }
+
+    // Input phụ thiếu thì vẫn dùng vector gốc, còn input gửi sai schema không được đưa tới Qdrant.
+    private isValidViewPair(value: unknown): boolean {
+        return (
+            value === undefined ||
+            (Array.isArray(value) &&
+                value.length === 2 &&
+                value.every((vector) => this.isNormalizedDetailVector(vector)))
+        );
+    }
+
+    // Các vector tùy chọn vẫn phải cùng kích thước và norm để cosine giữa hai lần truy vấn có thể so sánh.
+    private isNormalizedDetailVector(value: unknown): boolean {
+        if (
+            !Array.isArray(value) ||
+            value.length !== IMAGE_VECTOR_DIMENSIONS ||
+            value.some(
+                (component) =>
+                    typeof component !== 'number' ||
+                    !Number.isFinite(component),
+            )
+        ) {
+            return false;
+        }
+        const norm = Math.sqrt(
+            value.reduce((sum, component) => sum + component * component, 0),
+        );
+        return Number.isFinite(norm) && Math.abs(norm - 1) <= 0.01;
+    }
+
+    // Batch hai vùng trên đúng collection vật lý đã kiểm tra, chỉ đọc các ID trong shortlist.
+    // Chỉ ghép điểm có revision và fingerprint trùng lần tìm toàn ảnh để tránh trộn gallery đã thay đổi.
+    private async addDetailScores(
+        candidates: CatalogImageSearchCandidate[],
+        vectors: [number[], number[]],
+    ): Promise<void> {
+        const candidatesById = new Map(
+            candidates.map((candidate) => [candidate.productId, candidate]),
+        );
+        const response = await this.request(
+            `/collections/${encodeURIComponent(this.physicalCollection)}/points/query/batch`,
+            {
+                method: 'POST',
+                body: JSON.stringify({
+                    searches: vectors.map((vector) => ({
+                        query: [vector],
+                        filter: {
+                            must: [{ has_id: [...candidatesById.keys()] }],
+                        },
+                        params: { exact: true },
+                        limit: candidates.length,
+                        with_payload: [
+                            'catalogRevision',
+                            'imageFingerprint',
+                            'indexable',
+                            'modelVersion',
+                            'preprocessVersion',
+                        ],
+                        with_vector: false,
+                    })),
+                }),
+            },
+            IMAGE_DETAIL_TIMEOUT_MS,
+        );
+        if (!response.ok) throw new Error('QDRANT_IMAGE_DETAIL_SEARCH_FAILED');
+        const body = (await response.json()) as {
+            result?: Array<{
+                points?: Array<{
+                    id?: string;
+                    score?: number;
+                    payload?: ImagePointPayload;
+                }>;
+            }>;
+        };
+        if (!Array.isArray(body.result) || body.result.length !== 2) {
+            throw new Error('QDRANT_IMAGE_DETAIL_RESPONSE_INVALID');
+        }
+        const [first, last] = body.result.map(({ points }) => {
+            if (!Array.isArray(points))
+                throw new Error('QDRANT_IMAGE_DETAIL_RESPONSE_INVALID');
+            const scores = new Map<string, number>();
+            for (const { id, score, payload } of points) {
+                const candidate = id ? candidatesById.get(id) : undefined;
+                if (
+                    candidate &&
+                    typeof score === 'number' &&
+                    Number.isFinite(score) &&
+                    Math.abs(score) <= 1.00001 &&
+                    payload?.catalogRevision === candidate.catalogRevision &&
+                    this.matchesReusableImagePoint(
+                        payload,
+                        candidate.imageFingerprint,
+                    )
+                ) {
+                    scores.set(
+                        candidate.productId,
+                        Math.max(-1, Math.min(1, score)),
+                    );
+                }
+            }
+            return scores;
+        });
+        // Thiếu một trong hai vùng thì để ứng viên đi tiếp chỉ với điểm toàn ảnh.
+        if (!first || !last) return;
+        for (const candidate of candidates) {
+            const firstScore = first.get(candidate.productId);
+            const lastScore = last.get(candidate.productId);
+            if (firstScore !== undefined && lastScore !== undefined) {
+                candidate.detailScores = [firstScore, lastScore];
+            }
+        }
     }
 
     // Alias là ranh giới rollout: collection mới chưa promote không được trả kết quả rỗng như đã sẵn sàng.

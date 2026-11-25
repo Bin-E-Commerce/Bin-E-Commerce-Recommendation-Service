@@ -595,8 +595,8 @@ describe('ImageVectorIndexService versioned rollout', () => {
         },
     );
 
-    // Query chỉ đọc collection đã promote và trả ứng viên theo độ tương đồng toàn ảnh.
-    it.each(['base'])(
+    // Query chỉ đọc collection đã promote; Qdrant lỗi ở nhánh chi tiết vẫn trả ứng viên toàn ảnh.
+    it.each(['base', 'details', 'detail-error', 'strong'])(
         'should return image candidates for %s retrieval',
         async (mode) => {
             const alias = 'recommendation_product_image_embeddings_current';
@@ -849,6 +849,137 @@ describe('ImageVectorIndexService versioned rollout', () => {
                         JSON.parse(String(init?.body)),
                     ),
                 ).toEqual([]);
+            } finally {
+                fetchMock.mockRestore();
+            }
+        },
+    );
+
+    // Hướng xoay chỉ thắng nếu vượt mốc gốc đủ xa, có đối chứng trong ảnh gốc và metadata còn trùng.
+    it.each([
+        { rotatedScore: 0.84, rotatedWins: true },
+        { rotatedScore: 0.81, rotatedWins: false },
+    ])(
+        'should choose a corroborated rotation with similarity $rotatedScore',
+        async ({ rotatedScore, rotatedWins }) => {
+            // Arrange
+            const alias = 'recommendation_product_image_embeddings_current';
+            const modelVersion = 'pe-core-rotation-test';
+            const preprocessVersion = 'pe-core-image-transform-v1';
+            const collection = `${alias}_v2_${createHash('sha256').update(`${modelVersion}:${preprocessVersion}:512`).digest('hex').slice(0, 12)}`;
+            const originalLeader = '10000000-0000-4000-8000-000000000001';
+            const rotatedLeader = '10000000-0000-4000-8000-000000000002';
+            const payload = {
+                catalogRevision: '17',
+                modelVersion,
+                preprocessVersion,
+                indexable: true,
+                imageFingerprint: 'a'.repeat(64),
+            };
+            const vector = [1, ...Array<number>(511).fill(0)];
+            const fetchMock = jest
+                .spyOn(globalThis, 'fetch')
+                .mockImplementation(async (input) => {
+                    const url = String(input);
+                    if (url.endsWith('/aliases')) {
+                        return Response.json({
+                            result: {
+                                aliases: [
+                                    {
+                                        alias_name: alias,
+                                        collection_name: collection,
+                                    },
+                                ],
+                            },
+                        });
+                    }
+                    if (url.endsWith(`/collections/${collection}`)) {
+                        return Response.json({
+                            result: {
+                                config: {
+                                    params: {
+                                        vectors: {
+                                            size: 512,
+                                            distance: 'Cosine',
+                                            multivector_config: {
+                                                comparator: 'max_sim',
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                        });
+                    }
+                    if (url.endsWith('/points/query/batch')) {
+                        return Response.json({
+                            result: [
+                                {
+                                    points: [
+                                        {
+                                            id: originalLeader,
+                                            score: 0.798,
+                                            payload,
+                                        },
+                                        {
+                                            id: rotatedLeader,
+                                            score: 0.782,
+                                            payload,
+                                        },
+                                    ],
+                                },
+                                {
+                                    points: [
+                                        {
+                                            id: rotatedLeader,
+                                            score: rotatedScore,
+                                            payload,
+                                        },
+                                    ],
+                                },
+                                {
+                                    points: [
+                                        {
+                                            id: rotatedLeader,
+                                            score: 0.765,
+                                            payload,
+                                        },
+                                    ],
+                                },
+                            ],
+                        });
+                    }
+                    return new Response(null, { status: 500 });
+                });
+            const config = {
+                get: (key: string, fallback?: string) =>
+                    ({
+                        QDRANT_URL: 'http://qdrant.test',
+                        IMAGE_QDRANT_COLLECTION_ALIAS: alias,
+                        IMAGE_QDRANT_COLLECTION_VERSION: '2',
+                        IMAGE_SEARCH_MODEL_VERSION: modelVersion,
+                    })[key] ?? fallback,
+            } as ConfigService;
+            const target = new ImageVectorIndexService(config);
+
+            try {
+                // Act
+                const result = await target.searchCandidates({
+                    modelVersion,
+                    preprocessVersion,
+                    vector,
+                    rotationVectors: [vector, vector],
+                    limit: 20,
+                });
+
+                // Assert
+                expect(result[0]).toMatchObject({
+                    productId: rotatedWins ? rotatedLeader : originalLeader,
+                    rank: 1,
+                    similarityScore: rotatedWins ? rotatedScore : 0.798,
+                });
+                expect(result[0]?.detailScores).toEqual(
+                    rotatedWins ? [0.782, 0.765] : undefined,
+                );
             } finally {
                 fetchMock.mockRestore();
             }

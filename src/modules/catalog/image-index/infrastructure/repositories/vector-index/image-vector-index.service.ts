@@ -19,7 +19,8 @@ const IMAGE_VECTOR_DIMENSIONS = 512;
 const QDRANT_TIMEOUT_MS = 2_000;
 const IMAGE_DETAIL_TIMEOUT_MS = 1_000;
 const MAX_IMAGE_DETAIL_CANDIDATES = 24;
-const STRONG_IMAGE_SIMILARITY_FLOOR = 0.8;
+// Ảnh có dấu hiệu mất chi tiết cần bằng chứng cao hơn để tránh trả mẫu chỉ giống một phần.
+const STRONG_IMAGE_SIMILARITY_FLOOR = 0.82;
 const MIN_ROTATION_SIMILARITY = 0.82;
 const MIN_ROTATION_GAIN = 0.025;
 
@@ -545,7 +546,11 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
         const originalBest = original[0];
         if (
             !best ||
-            best.productId === originalBest?.productId ||
+            // Nếu sản phẩm dẫn đầu ở cả hai hướng, chỉ ưu tiên hướng gốc khi đã vượt ngưỡng.
+            // Hướng xoay vẫn có thể cứu phiên rỗng nếu thỏa các điều kiện xác nhận bên dưới.
+            (originalBest &&
+                best.productId === originalBest.productId &&
+                originalBest.similarityScore >= floor) ||
             best.similarityScore < Math.max(floor, MIN_ROTATION_SIMILARITY) ||
             best.similarityScore - (originalBest?.similarityScore ?? 0) <
                 MIN_ROTATION_GAIN ||

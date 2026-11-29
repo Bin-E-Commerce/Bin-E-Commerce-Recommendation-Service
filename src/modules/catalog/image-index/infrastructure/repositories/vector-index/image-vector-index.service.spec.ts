@@ -696,7 +696,9 @@ describe('ImageVectorIndexService versioned rollout', () => {
                                     points: [
                                         {
                                             id: '10000000-0000-4000-8000-000000000001',
-                                            score: 0.91,
+                                            // Ảnh thiếu chi tiết vẫn nhận ứng viên đúng tại biên ngưỡng.
+                                            score:
+                                                mode === 'strong' ? 0.82 : 0.91,
                                             payload: {
                                                 catalogRevision: '17',
                                                 modelVersion,
@@ -722,7 +724,9 @@ describe('ImageVectorIndexService versioned rollout', () => {
                                         },
                                         {
                                             id: '10000000-0000-4000-8000-000000000003',
-                                            score: 0.75,
+                                            // Điểm 0,81 từng lọt qua ngưỡng cho ảnh thiếu chi tiết.
+                                            score:
+                                                mode === 'strong' ? 0.81 : 0.75,
                                             payload: {
                                                 catalogRevision: '19',
                                                 modelVersion,
@@ -782,7 +786,7 @@ describe('ImageVectorIndexService versioned rollout', () => {
                         catalogRevision: '17',
                         imageFingerprint: 'a'.repeat(64),
                         rank: 1,
-                        similarityScore: 0.91,
+                        similarityScore: mode === 'strong' ? 0.82 : 0.91,
                         ...(mode === 'details'
                             ? { detailScores: [0.81, 0.76] }
                             : {}),
@@ -857,18 +861,51 @@ describe('ImageVectorIndexService versioned rollout', () => {
 
     // Hướng xoay chỉ thắng nếu vượt mốc gốc đủ xa, có đối chứng trong ảnh gốc và metadata còn trùng.
     it.each([
-        { rotatedScore: 0.84, rotatedWins: true },
-        { rotatedScore: 0.81, rotatedWins: false },
+        {
+            originalScore: 0.798,
+            rotatedScore: 0.84,
+            rotatedWins: true,
+            sameLeader: false,
+            strong: false,
+        },
+        {
+            originalScore: 0.798,
+            rotatedScore: 0.81,
+            rotatedWins: false,
+            sameLeader: false,
+            strong: false,
+        },
+        {
+            originalScore: 0.81,
+            rotatedScore: 0.88,
+            rotatedWins: true,
+            sameLeader: true,
+            strong: true,
+        },
+        {
+            originalScore: 0.84,
+            rotatedScore: 0.91,
+            rotatedWins: false,
+            sameLeader: true,
+            strong: true,
+        },
     ])(
         'should choose a corroborated rotation with similarity $rotatedScore',
-        async ({ rotatedScore, rotatedWins }) => {
+        async ({
+            originalScore,
+            rotatedScore,
+            rotatedWins,
+            sameLeader,
+            strong,
+        }) => {
             // Arrange
             const alias = 'recommendation_product_image_embeddings_current';
             const modelVersion = 'pe-core-rotation-test';
             const preprocessVersion = 'pe-core-image-transform-v1';
             const collection = `${alias}_v2_${createHash('sha256').update(`${modelVersion}:${preprocessVersion}:512`).digest('hex').slice(0, 12)}`;
             const originalLeader = '10000000-0000-4000-8000-000000000001';
-            const rotatedLeader = '10000000-0000-4000-8000-000000000002';
+            const secondProduct = '10000000-0000-4000-8000-000000000002';
+            const rotatedLeader = sameLeader ? originalLeader : secondProduct;
             const payload = {
                 catalogRevision: '17',
                 modelVersion,
@@ -917,11 +954,11 @@ describe('ImageVectorIndexService versioned rollout', () => {
                                     points: [
                                         {
                                             id: originalLeader,
-                                            score: 0.798,
+                                            score: originalScore,
                                             payload,
                                         },
                                         {
-                                            id: rotatedLeader,
+                                            id: secondProduct,
                                             score: 0.782,
                                             payload,
                                         },
@@ -968,6 +1005,7 @@ describe('ImageVectorIndexService versioned rollout', () => {
                     preprocessVersion,
                     vector,
                     rotationVectors: [vector, vector],
+                    ...(strong ? { strongMatchRequired: true } : {}),
                     limit: 20,
                 });
 
@@ -975,10 +1013,12 @@ describe('ImageVectorIndexService versioned rollout', () => {
                 expect(result[0]).toMatchObject({
                     productId: rotatedWins ? rotatedLeader : originalLeader,
                     rank: 1,
-                    similarityScore: rotatedWins ? rotatedScore : 0.798,
+                    similarityScore: rotatedWins ? rotatedScore : originalScore,
                 });
                 expect(result[0]?.detailScores).toEqual(
-                    rotatedWins ? [0.782, 0.765] : undefined,
+                    rotatedWins
+                        ? [sameLeader ? originalScore : 0.782, 0.765]
+                        : undefined,
                 );
             } finally {
                 fetchMock.mockRestore();

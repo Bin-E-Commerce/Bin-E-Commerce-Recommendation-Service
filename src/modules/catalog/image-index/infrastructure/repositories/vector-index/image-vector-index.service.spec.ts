@@ -859,6 +859,442 @@ describe('ImageVectorIndexService versioned rollout', () => {
         },
     );
 
+    // Chỉ nới cụm sát ngưỡng nếu điểm vùng khớp và nằm cùng revision; giữ chính sách cũ cho ảnh bị cắt.
+    it.each([
+        {
+            scenario: 'validated cluster',
+            boundaryScore: 0.566,
+            detailScores: [0.748, 0.734, 0.725, 0.713, 0.69, 0.6],
+            expanded: true,
+            strong: false,
+        },
+        {
+            scenario: 'second item just above the default floor',
+            secondScore: 0.754,
+            boundaryScore: 0.566,
+            detailScores: [0.748, 0.734, 0.725, 0.713, 0.69, 0.6],
+            expanded: true,
+            strong: false,
+        },
+        {
+            scenario: 'lower detail evidence without a distant leader',
+            boundaryScore: 0.566,
+            detailScores: [0.713, 0.6947, 0.6926, 0.6698, 0.65, 0.6],
+            expanded: true,
+            strong: false,
+        },
+        {
+            scenario: 'no score break',
+            boundaryScore: 0.621,
+            detailScores: [0.748, 0.734, 0.725, 0.713, 0.69, 0.6],
+            expanded: false,
+            strong: false,
+        },
+        {
+            scenario: 'weak image-region evidence',
+            boundaryScore: 0.566,
+            detailScores: [0.748, 0.734, 0.69, 0.68, 0.67, 0.6],
+            expanded: false,
+            strong: false,
+        },
+        {
+            scenario: 'strong-match request',
+            boundaryScore: 0.566,
+            detailScores: [0.748, 0.734, 0.725, 0.713, 0.69, 0.6],
+            expanded: false,
+            strong: true,
+        },
+    ])(
+        'should enforce visual cluster boundaries for $scenario',
+        async ({
+            boundaryScore,
+            detailScores,
+            expanded,
+            strong,
+            secondScore = 0.747,
+        }) => {
+            // Arrange
+            const alias = 'recommendation_product_image_embeddings_current';
+            const modelVersion = 'pe-core-cluster-test';
+            const preprocessVersion = 'pe-core-image-transform-v1';
+            const fingerprint = createHash('sha256')
+                .update(`${modelVersion}:${preprocessVersion}:512`)
+                .digest('hex')
+                .slice(0, 12);
+            const collection = `${alias}_v2_${fingerprint}`;
+            const queryPath = `/collections/${collection}/points/query`;
+            const payload = {
+                catalogRevision: '17',
+                imageFingerprint: 'a'.repeat(64),
+                modelVersion,
+                preprocessVersion,
+                indexable: true,
+            };
+            const points = [
+                0.779,
+                secondScore,
+                0.73,
+                0.726,
+                0.699,
+                0.6502,
+                boundaryScore,
+            ].map((score, index) => ({
+                id: `10000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+                score,
+                payload,
+            }));
+            const responses = new Map<string, unknown>([
+                [
+                    '/aliases',
+                    {
+                        aliases: [
+                            { alias_name: alias, collection_name: collection },
+                        ],
+                    },
+                ],
+                [
+                    `/collections/${collection}`,
+                    {
+                        config: {
+                            params: {
+                                vectors: {
+                                    size: 512,
+                                    distance: 'Cosine',
+                                    multivector_config: {
+                                        comparator: 'max_sim',
+                                    },
+                                },
+                            },
+                        },
+                    },
+                ],
+                [queryPath, { points }],
+            ]);
+            const detailPoints = detailScores.map((score, index) => ({
+                ...points[index]!,
+                score,
+            }));
+            const mockFetch = jest
+                .spyOn(globalThis, 'fetch')
+                .mockImplementation(async (input) => {
+                    const path = new URL(String(input)).pathname;
+                    if (path === `${queryPath}/batch`) {
+                        return Response.json({
+                            result: [
+                                { points: detailPoints },
+                                { points: detailPoints },
+                            ],
+                        });
+                    }
+                    return Response.json({ result: responses.get(path) });
+                });
+            const target = new ImageVectorIndexService(
+                new ConfigService({
+                    QDRANT_URL: 'http://qdrant.test',
+                    IMAGE_SEARCH_MODEL_VERSION: modelVersion,
+                }),
+            );
+            const vector = [1, ...Array<number>(511).fill(0)];
+
+            try {
+                // Act
+                const candidates = await target.searchCandidates({
+                    modelVersion,
+                    preprocessVersion,
+                    vector,
+                    detailVectors: [vector, vector],
+                    strongMatchRequired: strong,
+                    limit: 40,
+                });
+
+                // Assert
+                const expected = strong
+                    ? []
+                    : points.slice(0, expanded ? 5 : 1);
+                expect(candidates.map((item) => item.productId)).toEqual(
+                    expected.map((point) => point.id),
+                );
+                expect(candidates.map((item) => item.similarityScore)).toEqual(
+                    expected.map((point) => point.score),
+                );
+                expect(
+                    candidates.map((item) => item.inSimilarImageCluster),
+                ).toEqual(expected.map(() => (expanded ? true : undefined)));
+            } finally {
+                mockFetch.mockRestore();
+            }
+        },
+    );
+
+    // Phiên rỗng chỉ phục hồi đúng một ứng viên khi hai ảnh độc lập trong cùng gallery cùng xác nhận.
+    // Với ảnh khoanh vùng mơ hồ, dùng cùng bước xác minh và sàn cao hơn; toàn ảnh giữ luật cũ.
+    it.each([
+        ['two different images', 0.69, false, false, 'valid', true, true],
+        [
+            'rotation fails to corroborate',
+            0.69,
+            true,
+            false,
+            'valid',
+            true,
+            true,
+        ],
+        [
+            'the runner-up is too close',
+            0.712,
+            false,
+            false,
+            'valid',
+            false,
+            false,
+        ],
+        [
+            'strong matching is required',
+            0.69,
+            false,
+            true,
+            'valid',
+            false,
+            false,
+        ],
+        [
+            'the photos are duplicates',
+            0.69,
+            false,
+            false,
+            'duplicate',
+            true,
+            false,
+        ],
+        ['the second photo is weak', 0.69, false, false, 'weak', true, false],
+        ['the gallery was replaced', 0.69, false, false, 'stale', true, false],
+        [
+            'the optional gallery read fails',
+            0.69,
+            false,
+            false,
+            'error',
+            true,
+            false,
+        ],
+        [
+            'a selected region has only one strong gallery image',
+            0.749,
+            false,
+            false,
+            'weak',
+            true,
+            false,
+            0.772,
+            true,
+        ],
+        [
+            'both gallery images confirm the selected region',
+            0.749,
+            false,
+            false,
+            'valid',
+            true,
+            true,
+            0.772,
+            true,
+        ],
+        [
+            'a rotated crop falls back to an ambiguous original view',
+            0.749,
+            true,
+            false,
+            'weak',
+            true,
+            false,
+            0.772,
+            true,
+        ],
+        [
+            'an unfocused image has the same leading scores',
+            0.749,
+            false,
+            false,
+            'weak',
+            false,
+            true,
+            0.772,
+        ],
+        [
+            'a selected region clearly leads its runner-up',
+            0.735,
+            false,
+            false,
+            'weak',
+            false,
+            true,
+            0.772,
+            true,
+        ],
+    ] as const)(
+        'should verify gallery evidence when %s',
+        async (
+            _scenario,
+            runnerUpScore,
+            rotating,
+            strong,
+            galleryMode,
+            readsGallery,
+            recovers,
+            leaderScore: number = 0.734,
+            focusedRegion?: true,
+        ) => {
+            // Arrange
+            const modelVersion = 'pe-core-recovery-test';
+            const preprocessVersion = 'pe-core-image-transform-v1';
+            const alias = 'recommendation_product_image_embeddings_current';
+            const collection = `${alias}_v2_${createHash('sha256')
+                .update(`${modelVersion}:${preprocessVersion}:512`)
+                .digest('hex')
+                .slice(0, 12)}`;
+            const products = [
+                '10000000-0000-4000-8000-000000000001',
+                '10000000-0000-4000-8000-000000000002',
+            ] as const;
+            const pointPayload = {
+                catalogRevision: '12',
+                imageFingerprint: 'a'.repeat(64),
+                modelVersion,
+                preprocessVersion,
+                indexable: true,
+            };
+            const points = products.map((id, index) => ({
+                id,
+                score: index ? runnerUpScore : leaderScore,
+                payload: pointPayload,
+            }));
+            const vector = [1, ...Array<number>(511).fill(0)];
+            const rotated = [0, 1, ...Array<number>(510).fill(0)];
+            const first = [
+                leaderScore,
+                Math.sqrt(1 - leaderScore ** 2),
+                ...Array<number>(510).fill(0),
+            ];
+            const supportScore = focusedRegion
+                ? galleryMode === 'weak'
+                    ? 0.74
+                    : 0.758
+                : galleryMode === 'weak'
+                  ? 0.719
+                  : 0.724;
+            const second =
+                galleryMode === 'duplicate'
+                    ? [...first]
+                    : [
+                          supportScore,
+                          0,
+                          Math.sqrt(1 - supportScore ** 2),
+                          ...Array<number>(509).fill(0),
+                      ];
+            const galleryUrl = `http://qdrant.test/collections/${collection}/points/${products[0]}?with_payload=true&with_vector=true`;
+            const fetchMock = jest
+                .spyOn(globalThis, 'fetch')
+                .mockImplementation(async (input) => {
+                    const url = String(input);
+                    if (url.endsWith('/aliases')) {
+                        return Response.json({
+                            result: {
+                                aliases: [
+                                    {
+                                        alias_name: alias,
+                                        collection_name: collection,
+                                    },
+                                ],
+                            },
+                        });
+                    }
+                    if (url.endsWith(`/collections/${collection}`)) {
+                        return Response.json({
+                            result: {
+                                config: {
+                                    params: {
+                                        vectors: {
+                                            size: 512,
+                                            distance: 'Cosine',
+                                            multivector_config: {
+                                                comparator: 'max_sim',
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                        });
+                    }
+                    if (url.endsWith('/points/query/batch')) {
+                        return Response.json({
+                            result: [{ points }, { points }, { points }],
+                        });
+                    }
+                    if (url.endsWith('/points/query'))
+                        return Response.json({ result: { points } });
+                    if (url === galleryUrl) {
+                        if (galleryMode === 'error')
+                            return new Response(null, { status: 503 });
+                        return Response.json({
+                            result: {
+                                vector: [first, second],
+                                payload: {
+                                    ...pointPayload,
+                                    catalogRevision:
+                                        galleryMode === 'stale' ? '13' : '12',
+                                },
+                            },
+                        });
+                    }
+                    return new Response(null, { status: 500 });
+                });
+            const target = new ImageVectorIndexService({
+                get: (key: string, fallback?: string) =>
+                    ({
+                        QDRANT_URL: 'http://qdrant.test',
+                        IMAGE_SEARCH_MODEL_VERSION: modelVersion,
+                    })[key] ?? fallback,
+            } as ConfigService);
+
+            try {
+                // Act
+                const result = await target.searchCandidates({
+                    modelVersion,
+                    preprocessVersion,
+                    vector,
+                    rotationVectors: rotating ? [rotated, rotated] : undefined,
+                    strongMatchRequired: strong,
+                    focusedRegion,
+                    limit: 20,
+                });
+
+                // Assert
+                expect(result).toEqual(
+                    recovers
+                        ? [
+                              {
+                                  productId: products[0],
+                                  catalogRevision: pointPayload.catalogRevision,
+                                  imageFingerprint:
+                                      pointPayload.imageFingerprint,
+                                  similarityScore: leaderScore,
+                                  rank: 1,
+                              },
+                          ]
+                        : [],
+                );
+                expect(
+                    fetchMock.mock.calls.filter(
+                        ([input]) => String(input) === galleryUrl,
+                    ),
+                ).toHaveLength(readsGallery ? 1 : 0);
+                expect(fetchMock.mock.calls).toHaveLength(readsGallery ? 4 : 3);
+            } finally {
+                fetchMock.mockRestore();
+            }
+        },
+    );
+
     // Hướng xoay chỉ thắng nếu vượt mốc gốc đủ xa, có đối chứng trong ảnh gốc và metadata còn trùng.
     it.each([
         {

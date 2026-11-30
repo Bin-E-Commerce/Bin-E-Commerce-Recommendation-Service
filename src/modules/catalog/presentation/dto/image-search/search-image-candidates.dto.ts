@@ -3,6 +3,7 @@ import { Transform } from 'class-transformer';
 import {
     ArrayMaxSize,
     ArrayMinSize,
+    Equals,
     IsArray,
     IsBoolean,
     IsInt,
@@ -48,6 +49,12 @@ export class SearchImageCandidatesDto {
     @ValidateIf((_query, value) => value !== undefined)
     @IsBoolean()
     strongMatchRequired?: boolean;
+
+    // Giữ literal true từ Product, tránh implicit conversion nhận nhầm chuỗi "false".
+    @Transform(({ obj, key }) => (obj as Record<string, unknown>)[key])
+    @ValidateIf((_query, value) => value !== undefined)
+    @Equals(true)
+    focusedRegion?: true;
 
     @IsOptional()
     @Transform(({ value }) => Number(value))

@@ -23,6 +23,24 @@ const MAX_IMAGE_DETAIL_CANDIDATES = 24;
 const STRONG_IMAGE_SIMILARITY_FLOOR = 0.82;
 const MIN_ROTATION_SIMILARITY = 0.82;
 const MIN_ROTATION_GAIN = 0.025;
+const CLUSTER_MAX_LEADER_SCORE = 0.8;
+const CLUSTER_MIN_SCORE = 0.65;
+const CLUSTER_MAX_FLOOR_DROP = 0.1;
+const CLUSTER_MIN_BREAK = 0.05;
+const CLUSTER_MIN_SIZE = 4;
+const CLUSTER_MAX_SIZE = 10;
+const MAX_CLUSTER_BASE_MATCHES = 2;
+const CLUSTER_MIN_CONFIRMATION_SCORE = 0.69;
+const CLUSTER_DETAIL_CONFIRMATION_GAP = 0.04;
+const CLUSTER_MEMBER_DETAIL_SCORE = 0.65;
+const GALLERY_RECOVERY_MAX_SEARCH_FLOOR = 0.75;
+const GALLERY_RECOVERY_MIN_IMAGE_SCORE = 0.72;
+const GALLERY_RECOVERY_MIN_LEAD = 0.03;
+const GALLERY_RECOVERY_DUPLICATE_SCORE = 0.95;
+const COSINE_COMPARISON_TOLERANCE = 1e-6;
+const FOCUSED_REGION_REVIEW_CEILING = 0.79;
+const FOCUSED_REGION_MIN_LEAD = 0.025;
+const FOCUSED_REGION_MIN_GALLERY_SCORE = 0.75;
 
 interface ImagePointPayload {
     catalogRevision?: string;
@@ -337,7 +355,8 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
     }
 
     // Kiểm tra input trước I/O và chỉ đọc collection đã promote.
-    // Giữ điểm cosine cùng thứ hạng để Product tính lại ngưỡng sau khi xác minh catalog và áp bộ lọc.
+    // Giữ điểm cosine thật để Product áp lọc catalog. Chỉ mở rộng nhóm nhỏ sát ngưỡng
+    // khi điểm toàn ảnh và vùng chi tiết cùng xác nhận một cụm tách biệt.
     async searchCandidates(
         query: CatalogImageSearchQuery,
     ): Promise<CatalogImageSearchCandidate[]> {
@@ -381,6 +400,7 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
                     query.rotationVectors,
                     query.limit,
                     floor,
+                    query.focusedRegion === true,
                 );
             } catch (error) {
                 this.logger.warn(
@@ -412,19 +432,124 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
             );
         }
         const candidates = this.readImageCandidates(body.result.points, floor);
-        // Tối đa 24 ứng viên được đối chiếu riêng. Các ứng viên về sau vẫn có thể qua bộ lọc catalog.
-        if (query.detailVectors && candidates.length > 1) {
-            const shortlist = candidates.slice(0, MAX_IMAGE_DETAIL_CANDIDATES);
-            try {
-                await this.addDetailScores(shortlist, query.detailVectors);
-            } catch (error) {
-                // Qdrant chậm hoặc response lỗi chỉ làm mất bằng chứng bổ sung, không làm rớt tìm kiếm toàn ảnh.
-                this.logger.warn(
-                    `Catalog image detail scores unavailable: ${error instanceof Error ? error.constructor.name : 'unknown'}`,
-                );
+        // Chỉ mở thêm bằng chứng khi crop có ứng viên đạt sàn nhưng điểm dẫn đầu còn yếu.
+        if (
+            query.focusedRegion === true &&
+            candidates[0] &&
+            candidates[0].similarityScore < FOCUSED_REGION_REVIEW_CEILING &&
+            !(await this.isFocusedRegionMatchConfirmed(
+                this.readImageCandidates(body.result.points, 0),
+                query.vector,
+            ))
+        ) {
+            return [];
+        }
+        // Tận dụng điểm dưới ngưỡng Qdrant đã trả. Chỉ đọc thêm gallery khi danh sách đang rỗng.
+        if (!candidates.length && floor <= GALLERY_RECOVERY_MAX_SEARCH_FLOOR) {
+            return this.recoverFromGallery(
+                this.readImageCandidates(body.result.points, 0),
+                query.vector,
+                floor,
+            );
+        }
+        if (!query.detailVectors) return candidates;
+
+        // Giữ chính sách cũ cho ảnh thiếu chi tiết hoặc đã có nhiều kết quả đạt ngưỡng.
+        const leader = candidates[0];
+        const cluster =
+            !query.strongMatchRequired &&
+            leader &&
+            candidates.length <= MAX_CLUSTER_BASE_MATCHES &&
+            leader.similarityScore < CLUSTER_MAX_LEADER_SCORE
+                ? this.findSeparatedImageCluster(body.result.points, floor)
+                : [];
+        // Dùng cùng một batch chi tiết hiện có, giới hạn 24 ID hoặc cả cụm nhỏ đang xét.
+        const shortlist = cluster.length
+            ? cluster
+            : candidates.slice(0, MAX_IMAGE_DETAIL_CANDIDATES);
+        if (shortlist.length < 2) return candidates;
+        try {
+            await this.addDetailScores(shortlist, query.detailVectors);
+        } catch (error) {
+            // Thiếu bằng chứng chi tiết thì giữ danh sách đạt ngưỡng toàn ảnh.
+            this.logger.warn(
+                `Catalog image detail scores unavailable: ${error instanceof Error ? error.constructor.name : 'unknown'}`,
+            );
+            return candidates;
+        }
+
+        // Đo độ khớp vùng so với chính mốc của truy vấn để ảnh nén không bị mất cả cụm.
+        // Phải có hai sản phẩm khác xác nhận, trong đó có ít nhất một sản phẩm dưới ngưỡng cũ.
+        const clusterLeader = cluster[0];
+        if (!clusterLeader?.detailScores) return candidates;
+        const confirmationScore = Math.max(
+            CLUSTER_MIN_CONFIRMATION_SCORE,
+            Math.max(...clusterLeader.detailScores) -
+                CLUSTER_DETAIL_CONFIRMATION_GAP,
+        );
+        const confirmed = cluster
+            .slice(1)
+            .filter((candidate) =>
+                candidate.detailScores?.some(
+                    (score) => score >= confirmationScore,
+                ),
+            );
+        if (
+            confirmed.length < 2 ||
+            !confirmed.some((candidate) => candidate.similarityScore < floor)
+        ) {
+            return candidates;
+        }
+        // Kết quả đã đạt ngưỡng toàn ảnh vẫn được giữ. Thành viên bổ sung phải khớp vùng
+        // trên cùng phiên bản gallery mà batch vừa xác minh.
+        return cluster
+            .filter(
+                (candidate) =>
+                    candidate.similarityScore >= floor ||
+                    candidate.detailScores?.some(
+                        (score) => score >= CLUSTER_MEMBER_DETAIL_SCORE,
+                    ),
+            )
+            .map((candidate, index) => ({
+                ...candidate,
+                rank: index + 1,
+                inSimilarImageCluster: true,
+            }));
+    }
+
+    // Tìm ranh giới tự nhiên trong nhóm điểm gần nhất, chỉ xét các point đã kiểm tra contract.
+    // Cụm phải có đủ thành viên, nằm trên ngưỡng sàn và có ứng viên kế tiếp cách rõ.
+    // Nếu hết dữ liệu trước biên hoặc điểm giảm đều, không mở rộng.
+    private findSeparatedImageCluster(
+        points: ImageSearchPoint[],
+        floor: number,
+    ): ScoredImageCandidate[] {
+        const closest = this.readImageCandidates(points, 0).slice(
+            0,
+            CLUSTER_MAX_SIZE + 1,
+        );
+        const minimumScore = Math.max(
+            CLUSTER_MIN_SCORE,
+            floor - CLUSTER_MAX_FLOOR_DROP,
+        );
+        for (let index = 1; index < closest.length; index++) {
+            const previous = closest[index - 1]!;
+            const next = closest[index]!;
+            if (
+                previous.similarityScore - next.similarityScore >=
+                CLUSTER_MIN_BREAK
+            ) {
+                // Thành viên cuối cụm có thể quá yếu khi ảnh bị nén; chỉ giữ phần đạt sàn.
+                const cluster = closest
+                    .slice(0, index)
+                    .filter(
+                        (candidate) =>
+                            candidate.similarityScore >= minimumScore,
+                    );
+                return cluster.length >= CLUSTER_MIN_SIZE ? cluster : [];
             }
         }
-        return candidates;
+        return [];
     }
 
     // Mọi hướng dùng cùng schema và bộ lọc model; một vector trong ma trận lấy cosine tốt nhất của gallery.
@@ -495,6 +620,129 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
         return candidates;
     }
 
+    // Với vùng khách đã chọn, ứng viên điểm thấp và sát đối thủ cần hai ảnh catalog cùng khớp.
+    // So cả ứng viên ngay dưới sàn truy xuất vì nó vẫn là bằng chứng cho thấy ảnh mơ hồ.
+    private async isFocusedRegionMatchConfirmed(
+        candidates: ScoredImageCandidate[],
+        queryVector: number[],
+    ): Promise<boolean> {
+        const [leader, runnerUp] = candidates;
+        if (
+            !leader ||
+            !runnerUp ||
+            leader.similarityScore >= FOCUSED_REGION_REVIEW_CEILING ||
+            leader.similarityScore -
+                runnerUp.similarityScore +
+                COSINE_COMPARISON_TOLERANCE >=
+                FOCUSED_REGION_MIN_LEAD
+        ) {
+            return true;
+        }
+        return this.hasIndependentGallerySupport(
+            leader,
+            queryVector,
+            FOCUSED_REGION_MIN_GALLERY_SCORE,
+        );
+    }
+
+    // Giữ đúng một ứng viên ngoài sàn khi có khoảng cách rõ và hai ảnh gallery hỗ trợ.
+    private async recoverFromGallery(
+        candidates: ScoredImageCandidate[],
+        queryVector: number[],
+        floor: number,
+    ): Promise<ScoredImageCandidate[]> {
+        const [leader, runnerUp] = candidates;
+        // Ảnh cần khớp mạnh hoặc ngưỡng được vận hành đặt cao hơn mặc định không dùng nhánh này.
+        if (
+            floor > GALLERY_RECOVERY_MAX_SEARCH_FLOOR ||
+            !leader ||
+            !runnerUp ||
+            leader.similarityScore >= floor ||
+            leader.similarityScore < GALLERY_RECOVERY_MIN_IMAGE_SCORE ||
+            leader.similarityScore -
+                runnerUp.similarityScore +
+                COSINE_COMPARISON_TOLERANCE <
+                GALLERY_RECOVERY_MIN_LEAD
+        ) {
+            return [];
+        }
+
+        const supported = await this.hasIndependentGallerySupport(
+            leader,
+            queryVector,
+            GALLERY_RECOVERY_MIN_IMAGE_SCORE,
+        );
+        return supported ? [leader] : [];
+    }
+
+    // Xác nhận hai ảnh đủ điểm và không gần trùng trong cùng point, cùng fingerprint và revision.
+    // Việc đọc là tùy chọn; nếu Qdrant lỗi hoặc gallery đổi giữa hai bước, coi như thiếu bằng chứng.
+    private async hasIndependentGallerySupport(
+        leader: ScoredImageCandidate,
+        queryVector: number[],
+        minimumScore: number,
+    ): Promise<boolean> {
+        try {
+            const point = await this.readImagePoint(
+                leader.productId,
+                true,
+                IMAGE_DETAIL_TIMEOUT_MS,
+            );
+            const payload = point?.payload;
+            const gallery = point?.vector;
+            // Đọc vector và fingerprint từ cùng một response, chỉ chấp nhận gallery đúng schema v2.
+            if (
+                !payload ||
+                payload.catalogRevision !== leader.catalogRevision ||
+                !this.matchesReusableImagePoint(
+                    payload,
+                    leader.imageFingerprint,
+                ) ||
+                !this.isComparableGallery(gallery)
+            ) {
+                return false;
+            }
+
+            // Buộc cả hai ảnh vượt cùng ngưỡng để tránh giữ nhầm vì chỉ một ảnh trùng bối cảnh.
+            const supportingImages = gallery.filter(
+                (vector) =>
+                    this.imageCosine(queryVector, vector) >= minimumScore,
+            );
+            return supportingImages.some((vector, index) =>
+                supportingImages
+                    .slice(index + 1)
+                    .some(
+                        (other) =>
+                            this.imageCosine(vector, other) <
+                            GALLERY_RECOVERY_DUPLICATE_SCORE,
+                    ),
+            );
+        } catch (error) {
+            this.logger.warn(
+                `Catalog image gallery confirmation unavailable: ${error instanceof Error ? error.constructor.name : 'unknown'}`,
+            );
+            return false;
+        }
+    }
+
+    // Số ảnh và chuẩn vector phải đúng hợp đồng index để không tính điểm từ gallery lỗi.
+    private isComparableGallery(value: unknown): value is number[][] {
+        return (
+            Array.isArray(value) &&
+            value.length >= 2 &&
+            value.length <= IMAGE_SEARCH_MAX_PRODUCT_IMAGES &&
+            value.every((vector) => this.isNormalizedDetailVector(vector))
+        );
+    }
+
+    // Các vector đã xác thực norm trước khi gọi, nên tích vô hướng là cosine.
+    private imageCosine(left: number[], right: number[]): number {
+        return left.reduce(
+            (score, component, index) => score + component * right[index]!,
+            0,
+        );
+    }
+
     // Chỉ chọn góc xoay có điểm mạnh hơn rõ rệt và sản phẩm dẫn đầu cũng được điểm ảnh gốc xác nhận.
     // Khi hai hướng đề xuất hai sản phẩm gần ngang nhau, giữ hướng gốc để tránh tự xoay ảnh chụp dọc hợp lệ.
     private async searchWithRotation(
@@ -502,6 +750,7 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
         rotations: [number[], number[]],
         limit: number,
         floor: number,
+        focusedRegion: boolean,
     ): Promise<CatalogImageSearchCandidate[]> {
         const response = await this.request(
             `/collections/${encodeURIComponent(this.physicalCollection)}/points/query/batch`,
@@ -561,9 +810,21 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
                 best.similarityScore - rival.similarityScore <
                     MIN_ROTATION_GAIN)
         ) {
-            return original.filter(
+            const candidates = original.filter(
                 (candidate) => candidate.similarityScore >= floor,
             );
+            // Giữ bằng chứng từ hướng gốc nếu các hướng xoay không đủ điều kiện đổi kết quả.
+            if (!candidates.length) {
+                return this.recoverFromGallery(original, vector, floor);
+            }
+            // Khi không chọn được hướng xoay mạnh hơn, áp cùng yêu cầu xác nhận cho hướng gốc.
+            if (
+                focusedRegion &&
+                !(await this.isFocusedRegionMatchConfirmed(original, vector))
+            ) {
+                return [];
+            }
+            return candidates;
         }
 
         const otherById = new Map(
@@ -606,7 +867,7 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
     }
 
     // Các vector tùy chọn vẫn phải cùng kích thước và norm để cosine giữa hai lần truy vấn có thể so sánh.
-    private isNormalizedDetailVector(value: unknown): boolean {
+    private isNormalizedDetailVector(value: unknown): value is number[] {
         if (
             !Array.isArray(value) ||
             value.length !== IMAGE_VECTOR_DIMENSIONS ||
@@ -907,8 +1168,28 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
         includeVector = false,
     ): Promise<ImagePointPayload | null> {
         await this.ensureReady();
+        const point = await this.readImagePoint(productId, includeVector);
+        const payload = point?.payload;
+        if (!payload) return null;
+        // Multivector v2 dùng mảng vector không đặt tên; thiếu dữ liệu thì thử lập chỉ mục lại.
+        if (!includeVector || payload.indexedImageCount !== undefined)
+            return payload;
+        const vector = point.vector;
+        return Array.isArray(vector) && vector.every(Array.isArray)
+            ? { ...payload, indexedImageCount: vector.length }
+            : payload;
+    }
+
+    // Bên gọi xác nhận collection phù hợp trước. Đường truy vấn dùng timeout ngắn và chỉ đọc point.
+    private async readImagePoint(
+        productId: string,
+        includeVector: boolean,
+        timeoutMs = QDRANT_TIMEOUT_MS,
+    ): Promise<{ payload?: ImagePointPayload; vector?: unknown } | null> {
         const response = await this.request(
             `/collections/${encodeURIComponent(this.physicalCollection)}/points/${encodeURIComponent(productId)}?with_payload=true&with_vector=${includeVector}`,
+            {},
+            timeoutMs,
         );
         if (response.status === 404) return null;
         if (!response.ok) {
@@ -919,15 +1200,7 @@ export class ImageVectorIndexService implements CatalogImageVectorIndexPort {
         const body = (await response.json()) as {
             result?: { payload?: ImagePointPayload; vector?: unknown } | null;
         };
-        const payload = body.result?.payload;
-        if (!payload) return null;
-        // Multivector v2 dùng mảng vector không đặt tên; thiếu dữ liệu thì thử lập chỉ mục lại.
-        if (!includeVector || payload.indexedImageCount !== undefined)
-            return payload;
-        const vector = body.result?.vector;
-        return Array.isArray(vector) && vector.every(Array.isArray)
-            ? { ...payload, indexedImageCount: vector.length }
-            : payload;
+        return body.result ?? null;
     }
 
     // Chỉ giữ lại vector khi fingerprint gallery và hai version encoder còn khớp contract hiện hành.

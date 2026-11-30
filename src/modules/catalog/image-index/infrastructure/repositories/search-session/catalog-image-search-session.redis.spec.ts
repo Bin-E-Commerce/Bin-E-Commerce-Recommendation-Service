@@ -42,15 +42,35 @@ describe('CatalogImageSearchSessionRedis', () => {
         );
     });
 
-    // Session đã lưu giữ nguyên cosine; điểm hỏng không được truyền sang Product làm mốc lọc.
-    it('should round-trip a valid similarity score and reject a malformed one', async () => {
+    // Session giữ cosine và các bằng chứng xếp hạng; dữ liệu cũ thiếu marker vẫn đọc được.
+    it('should preserve valid ranking evidence and reject malformed metadata', async () => {
         // Arrange
+        const clusterCandidate = { ...candidate, inSimilarImageCluster: true };
+        const layoutCandidate = {
+            ...candidate,
+            keyboardLayoutReferenceId: '10000000-0000-4000-8000-000000000002',
+        };
         const mockRedis = {
             get: jest
                 .fn()
                 .mockResolvedValueOnce(JSON.stringify([candidate]))
+                .mockResolvedValueOnce(JSON.stringify([clusterCandidate]))
+                .mockResolvedValueOnce(JSON.stringify([layoutCandidate]))
                 .mockResolvedValueOnce(
                     JSON.stringify([{ ...candidate, similarityScore: 2 }]),
+                )
+                .mockResolvedValueOnce(
+                    JSON.stringify([
+                        { ...candidate, inSimilarImageCluster: 'true' },
+                    ]),
+                )
+                .mockResolvedValueOnce(
+                    JSON.stringify([
+                        {
+                            ...candidate,
+                            keyboardLayoutReferenceId: 'invalid-id',
+                        },
+                    ]),
                 ),
             set: jest.fn(),
         };
@@ -59,6 +79,14 @@ describe('CatalogImageSearchSessionRedis', () => {
 
         // Act & Assert
         await expect(target.get(id)).resolves.toEqual([candidate]);
+        await expect(target.get(id)).resolves.toEqual([clusterCandidate]);
+        await expect(target.get(id)).resolves.toEqual([layoutCandidate]);
+        await expect(target.get(id)).rejects.toThrow(
+            'IMAGE_SEARCH_SESSION_DATA_INVALID',
+        );
+        await expect(target.get(id)).rejects.toThrow(
+            'IMAGE_SEARCH_SESSION_DATA_INVALID',
+        );
         await expect(target.get(id)).rejects.toThrow(
             'IMAGE_SEARCH_SESSION_DATA_INVALID',
         );

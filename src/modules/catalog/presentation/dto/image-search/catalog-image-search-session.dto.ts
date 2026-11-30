@@ -1,8 +1,9 @@
 // DTO session chỉ nhận metadata candidate từ Product Service, không nhận ảnh hay embedding.
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
     ArrayMaxSize,
     ArrayMinSize,
+    Equals,
     IsArray,
     IsInt,
     IsNumber,
@@ -48,6 +49,18 @@ export class CatalogImageSearchSessionCandidateDto {
     @Min(-1, { each: true })
     @Max(1, { each: true })
     detailScores?: [number, number];
+
+    // Vắng field ở phiên cũ; chỉ nhận cờ xác nhận, không chuyển kiểu từ chuỗi.
+    @Transform(({ obj, key }) => (obj as Record<string, unknown>)[key])
+    @ValidateIf((_candidate, value) => value !== undefined)
+    @Equals(true)
+    inSimilarImageCluster?: true;
+
+    // Giữ đúng ID mốc Product đã kiểm tra; phiên cũ có thể vắng trường này.
+    @Transform(({ obj, key }) => (obj as Record<string, unknown>)[key])
+    @ValidateIf((_candidate, value) => value !== undefined)
+    @IsUUID()
+    keyboardLayoutReferenceId?: string;
 }
 
 export class CreateCatalogImageSearchSessionDto {

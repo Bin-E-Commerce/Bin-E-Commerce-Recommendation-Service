@@ -13,6 +13,8 @@ import type { CatalogImageSearchCandidate } from '@/modules/catalog/image-index/
 const SESSION_TTL_SECONDS = 600;
 const MAX_SESSION_CANDIDATES = 500;
 const SESSION_KEY_PREFIX = 'recommendation:image-search:session:';
+const UUID_PATTERN =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 @Injectable()
 export class CatalogImageSearchSessionRedis
@@ -87,11 +89,10 @@ export class CatalogImageSearchSessionRedis
         return value.every((candidate) => {
             if (!candidate || typeof candidate !== 'object') return false;
             const item = candidate as Record<string, unknown>;
+            // Mốc bố cục phải là ID sản phẩm hợp lệ để Product đối chiếu với mốc còn trong catalog.
             if (
                 typeof item.productId !== 'string' ||
-                !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
-                    item.productId,
-                ) ||
+                !UUID_PATTERN.test(item.productId) ||
                 seen.has(item.productId) ||
                 typeof item.catalogRevision !== 'string' ||
                 !/^\d{1,19}$/.test(item.catalogRevision) ||
@@ -112,6 +113,11 @@ export class CatalogImageSearchSessionRedis
                                 score < -1 ||
                                 score > 1,
                         ))) ||
+                (item.inSimilarImageCluster !== undefined &&
+                    item.inSimilarImageCluster !== true) ||
+                (item.keyboardLayoutReferenceId !== undefined &&
+                    (typeof item.keyboardLayoutReferenceId !== 'string' ||
+                        !UUID_PATTERN.test(item.keyboardLayoutReferenceId))) ||
                 !Number.isInteger(item.rank) ||
                 Number(item.rank) < 1 ||
                 Number(item.rank) > MAX_SESSION_CANDIDATES

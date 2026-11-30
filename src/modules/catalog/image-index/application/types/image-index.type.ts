@@ -34,6 +34,10 @@ export interface CatalogImageSearchCandidate {
     rank: number;
     similarityScore?: number;
     detailScores?: [number, number];
+    // Cụm ảnh đã xác nhận bằng điểm toàn ảnh và vùng chi tiết, giữ qua các lần lọc phiên.
+    inSimilarImageCluster?: true;
+    // Product gửi ID mốc keycap đã dùng để đối chiếu hai vùng, giữ qua các lần lọc phiên.
+    keyboardLayoutReferenceId?: string;
 }
 
 // Contract bắt buộc cùng vector space với ảnh catalog; không nhận text embedding ở endpoint này.
@@ -44,6 +48,7 @@ export interface CatalogImageSearchQuery {
     detailVectors?: [number[], number[]];
     rotationVectors?: [number[], number[]];
     strongMatchRequired?: boolean;
+    focusedRegion?: true;
     limit: number;
 }
 

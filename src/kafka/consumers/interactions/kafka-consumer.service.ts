@@ -1,4 +1,4 @@
-// Consumer này chạy nền, chuyển raw Kafka message cho interaction processor và không làm chết loop khi một event lỗi.
+// Consumer chuyển sự kiện Kafka cho các processor và giữ offset chưa commit để có thể phát lại khi mất kết nối.
 
 import {
     Injectable,
@@ -29,7 +29,6 @@ import {
 export class KafkaConsumerService implements OnModuleInit, OnModuleDestroy {
     private readonly logger = new Logger(KafkaConsumerService.name);
     private readonly consumer: Consumer;
-    private started = false;
     private stopping = false;
     private restartTimer?: NodeJS.Timeout;
 
@@ -60,6 +59,12 @@ export class KafkaConsumerService implements OnModuleInit, OnModuleDestroy {
                 'recommendation-interactions-v1',
             ),
         });
+
+        // KafkaJS ngắt kết nối trước khi phát CRASH. Lỗi vòng nhận xảy ra sau khi run() đã trả về.
+        // Chỉ tự lên lịch khi KafkaJS không restart để tránh hai vòng nhận chung một consumer.
+        this.consumer.on(this.consumer.events.CRASH, ({ payload }) => {
+            if (!payload.restart) this.scheduleRestart(payload.error);
+        });
     }
 
     // Bắt đầu consumer không chặn bootstrap HTTP vì consumer.run là process loop dài hạn.
@@ -72,11 +77,12 @@ export class KafkaConsumerService implements OnModuleInit, OnModuleDestroy {
     async onModuleDestroy(): Promise<void> {
         this.stopping = true;
         if (this.restartTimer) clearTimeout(this.restartTimer);
+        this.restartTimer = undefined;
         await this.consumer.disconnect().catch(() => undefined);
-        this.started = false;
     }
 
-    // Subscribe interaction topic và giao từng message cho processor có retry/DLQ.
+    // Kết nối và subscribe toàn bộ topic trước khi giao message cho processor có retry/DLQ.
+    // Kiểm tra lại shutdown sau I/O để lần kết nối đang chờ không khởi chạy vòng nhận mới.
     private async start(): Promise<void> {
         try {
             await this.consumer.connect();
@@ -85,9 +91,17 @@ export class KafkaConsumerService implements OnModuleInit, OnModuleDestroy {
                 ...RECOMMENDATION_CATALOG_TOPICS,
                 ...RECOMMENDATION_PURCHASE_TOPICS,
             ]) {
-                await this.consumer.subscribe({ topic, fromBeginning: false });
+                // Khi offset tương tác đã hết retention, đọc phần log còn lưu. Event ID bảo vệ khỏi ghi trùng.
+                // Offset hợp lệ vẫn được ưu tiên, còn các topic khác giữ chính sách đọc hiện hành.
+                await this.consumer.subscribe({
+                    topic,
+                    fromBeginning: topic === RECOMMENDATION_INTERACTIONS_TOPIC,
+                });
             }
-            this.started = true;
+            if (this.stopping) {
+                await this.consumer.disconnect();
+                return;
+            }
             this.logger.log(
                 `Kafka consumer subscribed to ${RECOMMENDATION_INTERACTIONS_TOPIC}`,
             );
@@ -146,26 +160,30 @@ export class KafkaConsumerService implements OnModuleInit, OnModuleDestroy {
                 },
             });
         } catch (error) {
-            this.logger.warn(
-                `Kafka consumer is unavailable: ${this.getErrorMessage(error)}`,
-            );
+            // Lỗi bootstrap có thể xảy ra khi đang kết nối hoặc đăng ký topic, nên dọn kết nối dở trước.
             await this.consumer.disconnect().catch(() => undefined);
-            this.started = false;
-            if (!this.stopping && !this.restartTimer) {
-                this.restartTimer = setTimeout(
-                    () => {
-                        this.restartTimer = undefined;
-                        void this.start();
-                    },
-                    Number(
-                        this.config.get<string>(
-                            'KAFKA_RECONNECT_DELAY_MS',
-                            '5000',
-                        ),
-                    ),
-                );
-            }
+            this.scheduleRestart(error);
         }
+    }
+
+    // Dùng chung một hẹn giờ cho lỗi khởi động và lỗi vòng nhận để giữ nguyên group và offset đã commit.
+    // Cấu hình không hợp lệ dùng lại mặc định để lỗi kéo dài không tạo vòng kết nối liên tục.
+    private scheduleRestart(error: unknown): void {
+        if (this.stopping || this.restartTimer) return;
+
+        this.logger.warn(
+            `Kafka consumer is unavailable: ${this.getErrorMessage(error)}`,
+        );
+        const configured = Number(
+            this.config.get<string>('KAFKA_RECONNECT_DELAY_MS', '5000'),
+        );
+        const delay =
+            Number.isFinite(configured) && configured > 0 ? configured : 5_000;
+
+        this.restartTimer = setTimeout(() => {
+            this.restartTimer = undefined;
+            void this.start();
+        }, delay);
     }
 
     // Chuẩn hóa lỗi kết nối để log ngắn gọn và không ghi raw message ra log.
